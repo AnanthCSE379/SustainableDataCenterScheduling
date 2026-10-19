@@ -1,0 +1,9 @@
+# Direct dependency versions used by the verified Python 3.12.6 runtime.
+# This is a runtime snapshot, not a full transitive dependency lock.
+numpy==2.2.6
+pandas==2.2.3
+pyarrow==23.0.1
+torch==2.6.0
+scikit-learn==1.9.0
+gymnasium==1.2.3
+pytest==8.4.1
