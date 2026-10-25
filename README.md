@@ -1,105 +1,107 @@
 # Sustainable Data Center Scheduling
 
-The scheduler now **chooses a virtual cluster for each arriving job**, rather
-than deciding how many jobs to admit each minute. No new training has started.
+A reinforcement-learning experiment that assigns each arriving job to a virtual
+cluster, aiming to reduce carbon cost while protecting service quality.
 
-## How it works
+**Training is paused.** The current implementation is `paper-vc-v4`; its reward
+and scheduling checks pass, but useful real-workload RL improvement is not yet
+established. Do not mistake old saved models for verified current results.
 
-1. A job arrives with its GPU demand and known duration.
-2. Three D3QN agents score the virtual clusters. Their standardized Q scores
-   are combined into one routing decision.
-3. The selected cluster assigns GPU slots in FIFO order. Each assignment
-   records the logical node, GPU slot, start and finish. Busy clusters queue
-   work; there is no HOLD action, admission quota or minute-by-minute polling.
-4. The simulator counts the entire execution, including queued execution tails.
-   It calculates the paper's per-job carbon/QoS reward, using trace-based power.
-5. All three agents learn from that same decision, with different objective
-   preferences and separate networks/replay buffers.
+## Start here
 
-Job duration comes from `run_time` (seconds), not `time_limit` (maximum requested
-minutes). Treating recorded duration as known at arrival is an explicit
-paper-reference simulation assumption, not a production runtime prediction.
-The strict paper observation is arrival time, GPU demand, duration, and idle
-GPUs per virtual cluster. It does not include a carbon forecast or future power.
+1. Read this page for the project layout.
+2. Read [the code guide](docs/code_guide.md) for variables, units and schemas.
+3. Read [the reward explanation](docs/reward.md) for the objective and shaping.
+4. Read [the data notes](docs/data.md) for provenance and limitations.
 
-The paper allows different GPU branches of one job to start at different times.
-That is implemented literally; it is **not a validated MPI/gang-job execution
-model for real M100 deployment**. Missing/zero GPU requests use explicitly
-reported allocated-node proxies. See the audit before interpreting results.
-
-## Essential files
+## Only the essentials
 
 ```text
-data/          Original inputs and prepared tables (Git-ignored)
-models/        Power estimates, inference models, checkpoints (Git-ignored)
-results/       Logs, caches, metrics, old experiments (Git-ignored)
+train.py          Training launcher; this is the only training entry point
+eda.py            Optional time-series plots; does not train
+config.json       Experiment settings
+requirements.txt  Runtime/test dependencies
+pyproject.toml    Test and formatting settings
+
 src/
-  data.py         Load jobs, identify power, integrate carbon
-  environment.py  Virtual clusters, FIFO execution, node/GPU assignments
-  model.py        D3QN, Huber loss, replay and saving/loading
-  train.py        Daily-case ensemble co-training, May selection, June evaluation
-  evaluate.py     Routing baselines, Q-score ensemble and benchmark reporting
-tests/         Numerical, scheduling, learning and resume checks
-docs/          Research paper, implementation audit and dataset audit
-train.py       Single entry point
-config.json    Settings
+  data.py         Read jobs/carbon; integrate energy; estimate missing power
+  environment.py  Arrival -> VC -> FIFO GPU reservations and accounting
+  rewards.py      Business utility, fixed scale and reward shaping
+  model.py        D3QN network, replay buffer, learning and saving/loading
+  train.py        Three-agent training, May selection and frozen evaluation
+  evaluate.py     Heuristics, ensemble action selection and result comparisons
+  __init__.py     Import compatibility needed by existing cached data
+
+tests/
+  helpers.py           Shared tiny synthetic fixtures
+  test_data.py         Data preparation, integration and cache compatibility
+  test_environment.py  Routing, resource conservation and observation layout
+  test_rewards.py      Carbon/QoS utility, service guards and shaping
+  test_model.py        D3QN math, learning, checkpoints and inference
+  test_training.py     Pipeline, May-only selection, safety gates and resume
+  test_eda.py          Correct time-series plots and missing-data handling
+
+docs/
+  paper.pdf       Reference research paper
+  code_guide.md   Detailed code/schema reference
+  reward.md       Current reward design and evidence
+  data.md         Dataset coverage, provenance and caveats
+
+data/             Local input tables and carbon data — Git-ignored
+models/           Local predictors/weights/checkpoints — Git-ignored
+results/          Generated logs, plots, metrics and historical evidence — Git-ignored
 ```
 
-`src/__init__.py` also keeps old saved data importable. Existing datasets,
-models and result folders have not been deleted or rewritten.
+Maintained code is in `src/`, not in model exports or historical result folders.
+There is no backend/frontend or separate collection of training/audit launchers.
 
-## Paper alignment and remaining differences
+## What happens to one job?
 
-Read [the implementation audit](docs/paper_implementation_audit.md). It maps
-the equations and Algorithm 1 to the implementation, lists remaining
-differences with justifications, and records empirical evidence.
+1. Build an observation from its demand, known runtime, existing reservations
+   and the last completed carbon bin.
+2. Mask routes that cannot fit it or would avoidably violate service bounds.
+3. Choose a VC using the three agents' standardized Q scores.
+4. Reserve that VC's GPU slots in FIFO order and account for the entire execution.
+5. Record physical carbon/QoS separately from centered/shaped learning feedback.
 
-Defaults: eight logical VCs, gamma 0.99 **per job**, paper network/Adam settings,
-epsilon 0.4 to 0.1 with factor 0.995 **per completed daily case**, multiplicative
-carbon/QoS reward, per-agent minibatch reward Z-scores, standardized ensemble
-Q-scores, and the target-update convention printed in Algorithm 1. Huber loss
-and identified trace/estimated power are retained intentionally.
+Actions are VC indices, not minute-by-minute admission quotas. The simulation
+explicitly assumes recorded runtimes are known. It follows the paper's separate
+GPU-branch starts, not a validated production gang/MPI scheduler.
 
-The default budget is now **800 complete daily cases per phase/seed**, not
-300,000 admission decisions. This follows the paper's case-pass convention but
-is not a claim that 800 is sufficient for M100; its heavier example uses 1,800.
-It can take much longer than the old decision budget. `--steps N` explicitly
-switches to a bounded decision budget for a diagnostic run.
+Selection fits eligible May 1–21 cases and checks May 22–26. Final fitting uses
+eligible May cases. Settings are frozen before June evaluation; June has already
+been inspected historically and is development data, not an untouched test set.
 
-Selection uses eligible May 1-21 cases and May 22-26 validation cases. Final
-training uses all eligible May cases. Entire days without guaranteed complete
-tails are excluded and listed; individual jobs are never dropped to improve a
-comparison. June remains outside fitting and model selection.
+Power/emissions remain **provisional**. Shared-node attribution, estimated power,
+resource proxies and synthetic VC multipliers prevent verified physical-emissions
+claims. The service bound of 0.95 is an engineering default, not an M100 SLA.
 
-Power/emissions remain **provisional** because node power is not isolated
-per-job power, among other limitations. The synthetic VC carbon multipliers
-are modeling assumptions, not measured differences between physical M100 nodes.
+## Check the project
 
-## Verification and commands
-
-Use the working Python 3.12 interpreter:
+From this folder, using the working Python 3.12 interpreter:
 
 ```bash
-/Library/Frameworks/Python.framework/Versions/3.12/bin/python3 -m pytest -q
-/Library/Frameworks/Python.framework/Versions/3.12/bin/python3 train.py --help
+/Library/Frameworks/Python.framework/Versions/3.12/bin/python3 -B -m pytest -q
+/Library/Frameworks/Python.framework/Versions/3.12/bin/python3 -B train.py --help
 ```
 
-The opt-in real-May diagnostic only simulates schedules; it does not fit or train:
+The focused suite currently passes **100 checks**, including a reverse-order run.
+
+Optional carbon plot, without training:
 
 ```bash
-PYTHONPATH=. /Library/Frameworks/Python.framework/Versions/3.12/bin/python3 -B tests/verify_vc.py
+/Library/Frameworks/Python.framework/Versions/3.12/bin/python3 -B eda.py --only carbon
 ```
 
-It reads existing local job/power fixtures and replaces their cached carbon with
-the current five-minute CSV. Evidence is saved under
-`results/vc-implementation-verification/`. Normal preparation uses a new cache
-version that fingerprints both job tables and carbon. Old caches are preserved.
+Do not resume an old experiment under changed source/settings. Any future
+training needs an explicitly chosen fresh run ID and a bounded May check first.
 
-Future VC training requires a **new run ID** (default `may-vc-v1`). The old
-admission-model checkpoints cannot resume as routing models; their state,
-action and reward meanings differ. New ensemble checkpoints are atomic and
-omit immutable datasets. Small inference-only exports omit replay/optimizers.
+## Where did the old files go?
 
-The completed October 18 experiment used the old admission design. Its results
-do not establish the performance of this implementation. No new June evaluation
-or production training was performed during this change.
+Superseded diagnostic scripts, old test layouts and historical reports were
+removed from the active tree. Exact pre-cleanup copies are recoverable from:
+
+`results/archive/structure-cleanup-20261025.tar.gz`
+
+Existing datasets, model files, logs and experiment results were not deleted or
+moved. The archive is historical reference, not another supported entry point.
