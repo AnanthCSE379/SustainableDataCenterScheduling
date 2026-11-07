@@ -13,10 +13,25 @@ from src.data import (
     Request,
     Job,
     profile_cost,
-    cumulative_profile,
     derive_profile,
     prepare,
 )
+
+
+def cumulative_profile(outcome, carbon, start):
+    """Independent test oracle: split at both boundaries and sample midpoints."""
+    end = start + outcome.runtime
+    carbon_edges = carbon.times[(carbon.times > start) & (carbon.times < end)] - start
+    edges = np.unique(np.r_[outcome.edges, carbon_edges])
+    midpoints = (edges[:-1] + edges[1:]) / 2
+    power_indices = np.searchsorted(outcome.edges, midpoints, side="right") - 1
+    energy = outcome.watts[power_indices] * np.diff(edges) / 3_600_000
+    intensity = np.array([carbon.at(start + time) for time in midpoints])
+    return (
+        edges,
+        np.r_[0.0, np.cumsum(energy)],
+        np.r_[0.0, np.cumsum(energy * intensity / 1000)],
+    )
 
 
 def test_cached_integrals_match_independent_integration():
@@ -56,7 +71,7 @@ def test_power_arrays_are_not_stretched_or_zero_filled():
 def test_carbon_resolution_and_boundary_integrals(step):
     c = Carbon(np.arange(0, 86400, step), np.full(86400 // step, 200.0))
     assert c.step == step and c.end == 86400
-    assert c.integral(1, 86399) == pytest.approx(200 * 86398)
+    assert c.primitive(86399) - c.primitive(1) == pytest.approx(200 * 86398)
     o = Outcome(
         4000,
         np.array([0.0, 17.0, 4000.0]),
@@ -101,7 +116,9 @@ def test_raw_preparation_fits_only_may_power_and_supplies_known_length(tmp_path)
                 num_gpus_req=4,
                 nodes=[10],
                 job_state="COMPLETED",
-                node_power_consumption=[1000.0 if i < 120 else 1.0e9] * 4,
+                node_power_consumption=(
+                    [] if i == 122 else [1000.0 if i < 120 else 1.0e9] * 4
+                ),
             )
         )
     pq.write_table(pa.Table.from_pylist(rows), folder / "jobs_fixture.parquet")
@@ -114,9 +131,10 @@ def test_raw_preparation_fits_only_may_power_and_supplies_known_length(tmp_path)
     assert bundle["manifest"]["fitting_jobs"] == 120
     assert bundle["carbon"].step == 300
     assert len(bundle["manifest"]["files"]) == 2
-    assert all(j.request.predicted_runtime == j.outcome.runtime for j in bundle["jobs"])
+    assert all(j.outcome.runtime == 60 for j in bundle["jobs"])
     # June's 1e9-W examples cannot move the constant 1000-W May prediction.
-    assert all(np.isclose(j.request.predicted_power_w, 1000) for j in bundle["jobs"])
+    assert bundle["jobs"][-1].outcome.quality == "estimated"
+    assert bundle["jobs"][-1].outcome.watts == pytest.approx([1000])
     with (tmp_path / "models/trained/selection_vc_power.pkl").open("rb") as handle:
         models = pickle.load(handle)
     assert "runtime" not in models and "power" in models
@@ -126,7 +144,7 @@ def test_raw_preparation_fits_only_may_power_and_supplies_known_length(tmp_path)
 def test_legacy_cache_module_names_still_load():
     legacy = "sustainable_data_center_scheduling.data.contracts"
     assert importlib.import_module(legacy).Request is Request
-    request = Request(1, 86400, 1, 4, 1, 600, 60, 1000)
+    request = Request(1, 86400, 1, 4, 1, 600)
     outcome = Outcome(
         60,
         np.array([0.0, 60.0]),

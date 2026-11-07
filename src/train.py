@@ -35,8 +35,6 @@ from .evaluate import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
-# Saved preference order: carbon-heavy, balanced, then QoS-heavy.
-PREFERENCES = ((1.8, 0.2), (1.0, 1.0), (0.2, 1.8))
 
 
 def json_default(value):
@@ -393,7 +391,7 @@ def load_ensemble(path, inference=False):
             "checkpoint protocol is incompatible with current VC training; start a distinct run"
         )
     agents = [
-        InferenceAgent(p) if inference else D3QN.from_payload(p)[0]
+        InferenceAgent(p) if inference else D3QN.from_payload(p)
         for p in payload["agents"]
     ]
     return agents, payload["context"]

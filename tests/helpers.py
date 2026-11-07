@@ -6,19 +6,19 @@ Small networks/bundles keep current regressions fast and reproducible.
 
 from unittest.mock import patch
 import numpy as np
-from src import model, train
+from src import model
 from src.data import Carbon, Job, Outcome, Request, timestamp
 from src.environment import SchedulingEnv
 from src.model import D3QN, D3QNConfig
 
 T = 86400.0
-PREFERENCES = train.PREFERENCES
+PREFERENCES = ((1.8, 0.2), (1.0, 1.0), (0.2, 1.8))
 
 
 def synthetic_job(identifier, runtime=60.0, gpus=1, nodes=1, watts=600.0, submit=T):
     """Build one tiny known-length job: seconds, watts, GPU/node counts are explicit."""
     return Job(
-        Request(identifier, submit, nodes, nodes * 4, gpus, 600.0, runtime, watts),
+        Request(identifier, submit, nodes, nodes * 4, gpus, 600.0),
         Outcome(
             runtime,
             np.array([0.0, runtime]),
@@ -77,7 +77,7 @@ def tiny_bundle():
     start = timestamp("2021-05-01")
     jobs = [
         Job(
-            Request(i, start + i * 17, 1, 4, 1, 600, 999, 1000),
+            Request(i, start + i * 17, 1, 4, 1, 600),
             Outcome(
                 60,
                 np.array([0.0, 60.0]),
@@ -111,7 +111,7 @@ def tiny_config():
         gradient_every=1,
         validation_every=100,
         checkpoint_every=2,
-        preferences=train.PREFERENCES,
+        preferences=PREFERENCES,
         training_ensemble_weights=[1.0, 1.0, 1.0],
         batch_size=2,
         learning_starts=2,

@@ -487,12 +487,10 @@ class SchedulingEnv:
 
         done means every cohort job is reserved and its FULL tail is accounted.
         truncated means a branch would exceed coverage; that job is not committed
-        and metrics() must reject the case. This is Gym-style output, not a
-        claim that SchedulingEnv subclasses gymnasium.Env.
+        and metrics() must reject the case.
 
         info includes raw/centered reward components, shaping and reference cost,
         actual carbon/QoS, service status, job/VC IDs and the NEXT action mask.
-        Public keys are documented in docs/code_guide.md and kept unchanged.
         """
         # 1. Check legality and complete-tail coverage BEFORE changing reservations.
         plan = self.preview(action)
@@ -541,6 +539,8 @@ class SchedulingEnv:
             )
         self._account(energy_kwh, emissions_kg, outcome.quality)
         # 3. Keep physical/business utility separate from all learning adjustments.
+
+        # IMPORTANT
         qos = outcome.runtime / (self.ends[request.job_id] - request.submit)
         paper_components = reward_components(emissions_kg, qos, "paper")
         objective_components = reward_components(

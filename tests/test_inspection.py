@@ -16,7 +16,7 @@ import torch
 
 from src import train
 from src.environment import SchedulingEnv
-from src.evaluate import Heuristic, combined_q
+from src.evaluate import combined_q
 from src.inspection import (
     DATABASE,
     TraceRecorder,
@@ -36,7 +36,6 @@ from src.rewards import scalarize
 from helpers import (
     PREFERENCES,
     T,
-    shaped_environment,
     shaped_topology,
     synthetic_carbon,
     synthetic_job,

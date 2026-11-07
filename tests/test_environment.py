@@ -18,7 +18,7 @@ def carbon(value=100, step=300):
 
 def job(i, submit=T, nodes=1, runtime=60, power=1000, gpus=1):
     return Job(
-        Request(i, submit, nodes, nodes * 4, gpus, 600, 999, 99999),
+        Request(i, submit, nodes, nodes * 4, gpus, 600),
         Outcome(
             runtime,
             np.array([0.0, runtime]),
@@ -97,7 +97,6 @@ def test_known_duration_state_excludes_future_power_and_carbon():
     a = job(1)
     b = replace(
         a,
-        request=replace(a.request, predicted_runtime=1, predicted_power_w=1),
         outcome=replace(a.outcome, watts=np.array([99999.0])),
     )
     e1, e2 = env([a]), env([b])

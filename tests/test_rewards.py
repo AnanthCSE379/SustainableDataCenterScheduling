@@ -676,7 +676,6 @@ def test_checkpoint_selection_cannot_be_inflated_by_shaping(tmp_path, monkeypatc
 def test_both_preferences_still_learn_controlled_routes_with_shaping(seed):
     # Equal energy: cleaner-but-queued vs dirtier-and-idle; explicit no service floor.
     jobs = [synthetic_job(0, runtime=600, watts=600000.0)]
-    rows = []
     top = shaped_topology() | {
         "node_counts": [1, 1],
         "reward_scale": {"carbon_scale_kg": 10.0},
@@ -710,4 +709,4 @@ def test_both_preferences_still_learn_controlled_routes_with_shaping(seed):
                 agent.remember(*example)
         for _ in range(350):
             assert np.isfinite(agent.learn())
-        assert agent.act(examples[0][0], [True, True], False) == expected
+        assert agent.q_values(examples[0][0]).argmax() == expected

@@ -74,8 +74,6 @@ historical classification of all 36 columns; current inputs are defined below.
 | `cores` | int historical allocated-core count. |
 | `gpus` | float GPU request; -1 means missing, 0 means CPU-only. |
 | `walltime` | float requested limit, seconds. |
-| `predicted_runtime` | float seconds; compatibility field storing known recorded runtime in this implementation. |
-| `predicted_power_w` | float watts; May-trained missing-power estimate. Not a current policy feature. |
 
 `Outcome` fields:
 
@@ -338,7 +336,7 @@ agents at inference; it does not normalize replay rewards.
 
 | Artifact | Important structure |
 |---|---|
-| Single-learner full checkpoint | config, states(feature count), actions(VC count), online/target weights, optimizer, replay, RNG states, counters, caller context. |
+| Learner payload inside the ensemble checkpoint | config, states(feature count), actions(VC count), online/target weights, optimizer, replay, RNG states and counters. |
 | Ensemble full checkpoint | protocol, agents(list of full learner payloads), context. Context holds phase/day position, config/input hashes, topology, environment snapshot, window RNG, episode history and validation counters. |
 | Ensemble inference export | protocol, topology, agents(config/states/actions/online only). Cannot resume learning. |
 | Environment snapshot | protocol, job_ids, topology, state(mutable reservations/accounting only). Immutable jobs/profiles are not copied into every snapshot. |

@@ -1,24 +1,12 @@
 """Inference-only routing policies and physical-metric comparisons.
 
-The legacy paper reward helpers support reference audits. Current v4 learning
-reward lives in rewards.py; neither Pareto comparisons nor checkpoint benchmarks
-interpret shaped reward as carbon savings. Importing this module performs no work.
+Current v4 learning reward lives in rewards.py. Pareto comparisons and benchmarks
+use the physical metrics. Importing this module performs no work.
 """
 
 import json
 from pathlib import Path
 import numpy as np
-
-
-def paper_rewards(runtime, wait, emissions):
-    """Eqs. 6-9. Input emissions are kg; convert explicitly to grams."""
-    return 1 / (1 + np.log(np.e + emissions * 1000)), 1 + runtime / (runtime + wait)
-
-
-def multiplicative_reward(runtime, wait, emissions, weights):
-    """Legacy scalar utility; runtime/wait are seconds, emissions are kilograms."""
-    carbon, qos = paper_rewards(runtime, wait, emissions)
-    return carbon ** weights[0] * qos ** weights[1]
 
 
 def combined_q(agents, weights, state, mask, diagnostics=None):

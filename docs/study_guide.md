@@ -224,8 +224,7 @@ harmless inspection if you are trying to avoid all filesystem writes.
 ## 3.2 Read the three records first
 
 `Request` stores job identity, submit time, historical allocated nodes/cores,
-GPU request, requested time limit, and compatibility fields named
-`predicted_runtime` and `predicted_power_w`. Only some of these reach the policy.
+GPU request, and requested time limit. Only some of these reach the policy.
 Allocated nodes and cores are proxies for resource requirements; their presence
 does not prove what was requested before the historical scheduler ran.
 
@@ -250,16 +249,12 @@ still says `15m`, so trust the timestamps and validation, not the filename.
 
 `at(t)` returns the value of the bin containing t. `primitive(times)` integrates
 intensity from coverage start to each time using a cumulative prefix array plus
-a partial-bin contribution. `integral(a,b)` subtracts two primitives. These
+a partial-bin contribution. Subtract two primitives to integrate an interval. These
 results have intensity-seconds units, not kilograms.
 
 At exact coverage end, `primitive()` can calculate a completed integral;
 `at()` cannot ask for a new bin beyond the end. This distinction prevents
 off-by-one mistakes when a job ends exactly on a coverage boundary.
-
-`forecast()` is a legacy previous-day lookup. It is not called by current v4
-observations. The existence of a forecast function is not evidence that the
-policy has forecasting information.
 
 ## 3.4 `profile_cost`: integrate the job at its simulated time
 
@@ -279,9 +274,8 @@ Worked varying-carbon example: a 1,000 W job runs for 600 seconds. The first
 `(1000*100*300 + 1000*300*300)/3_600_000_000 = 1/30 kg`.
 The average intensity here is 200 because the energy is equally split.
 
-`cumulative_profile()` independently splits at both power and carbon boundaries.
-It returns relative edges and cumulative energy/carbon. That independent route
-is useful for tests; do not assume it is the scheduler's main accounting cache.
+The independent integration check in `tests/test_data.py` splits at both power
+and carbon boundaries and compares the result against `profile_cost()`.
 
 ## 3.5 `derive_profile`: why some power traces are rejected
 
@@ -353,8 +347,8 @@ both `trace_provisional` and `estimated` carbon are provisional.
 
 Explain why `profile_cost()` changes carbon but not energy when a profile is
 shifted into different carbon bins. Explain why a cache can contain June jobs
-without fitting on June. Explain why `predicted_runtime` is misleading as a name
-in this implementation. Run `make test` or the focused data test command in
+without fitting on June. Explain where recorded runtime enters the observation.
+Run `make test` or the focused data test command in
 Chapter 10. Do not change cache schemas until these answers feel straightforward.
 
 # 4. Study `src/model.py`: a learner that does not know about jobs
@@ -477,11 +471,9 @@ it does not assert that this convention is the best practical choice.
 
 ## 4.8 Exploration and the shared training loop
 
-Standalone `D3QN.act(..., explore=True)` can explore and increments the learner's
-step count. Ensemble training does not call it: the coordinator chooses one
-shared action externally and increments every agent's steps once. If you later
-call `act()` and also increment counters in the trainer, schedules can advance
-twice. Keep ownership of counters explicit.
+The training coordinator chooses one shared action and increments every
+learner's step count once. Each learner supplies Q values and trains on its own
+reward for that shared action.
 
 `end_episode()` increments completed cases. Epsilon is a function of that count
 for multiplicative scheduling. Gamma discounts decisions: 0.99^69 is about 0.5.
@@ -491,14 +483,12 @@ physical-time horizon can vary substantially.
 ## 4.9 Checkpoints and inference exports
 
 A full learner payload stores config, dimensions, online/target weights, Adam,
-valid replay arrays, multiple RNG states, step/update/episode counters, and caller
-context. Restoring only weights is not exact resume. The tests compare the next
+valid replay arrays, RNG states, and step/update/episode counters. The ensemble
+stores scheduling context. Restoring only weights is not exact resume. The tests compare the next
 Adam/replay update after load against uninterrupted training.
 
-`InferenceAgent` contains only online behavior and refuses exploration. It
-cannot learn. `load_inference()` is a single-learner convenience export cache;
-the three-agent pipeline uses ensemble export logic in the training module.
-Do not interchange their file formats simply because both use `.pt`.
+`InferenceAgent` provides the online Q scores used by the ensemble policy.
+The training module exports the three learners' online weights and frozen topology.
 
 The full replay arrays alone cost about 245 bytes per valid row for F=28, J=8:
 224 for two float32 state vectors, 8 action, 4 reward, 1 terminal, 4 exponent,
@@ -1913,8 +1903,8 @@ reservations to test whether added features resolve useful aliasing.
 
 Job power/energy is not currently an observation. A future May-trained causal
 energy estimate could help identify energy-important jobs, but measured future
-power must not enter the policy. A causal carbon forecast is another separate
-feature experiment; current forecast() being present does not implement it.
+power must not enter the policy. A causal carbon forecast is a separate feature
+experiment.
 
 ## 17.4 Identify attainable scheduling flexibility
 

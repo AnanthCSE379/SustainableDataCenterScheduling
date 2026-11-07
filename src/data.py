@@ -10,13 +10,12 @@ energy is kWh, and emissions are kgCO2eq. No dataset preparation runs on import.
 See docs/code_guide.md for source columns, cache keys and limitations.
 """
 
-from dataclasses import dataclass
-import numpy as np
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 import hashlib
 import json
 import pickle
+import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
 from sklearn.ensemble import HistGradientBoostingRegressor
@@ -24,7 +23,7 @@ from sklearn.ensemble import HistGradientBoostingRegressor
 
 @dataclass(frozen=True)
 class Request:
-    """Job inputs and stored estimates; not all fields are policy observations.
+    """Job inputs; not all fields are policy observations.
 
     Allocated nodes/cores come from the historical trace. They are resource
     proxies, not proof of the original submission request. Keeping this record
@@ -42,10 +41,6 @@ class Request:
     gpus: float
     # Requested time limit in seconds (the source column is in minutes).
     walltime: float
-    # Stored for compatibility. Current experiments use recorded known runtime.
-    predicted_runtime: float
-    # May-fitted missing-power estimate in watts; not a current state feature.
-    predicted_power_w: float
 
 
 @dataclass(frozen=True)
@@ -135,25 +130,6 @@ class Carbon:
             times - self.times[indices]
         )
 
-    def integral(self, start, end):
-        """Return integrated intensity-seconds over [start, end]."""
-        return float(self.primitive(end) - self.primitive(start))
-
-    def forecast(self, time, horizon=None):
-        """Legacy previous-day forecast; horizon counts carbon bins, not seconds.
-
-        Uses only bins strictly before time. Current v4 observations do not call
-        this function; they use the last fully completed actual carbon bin.
-        """
-        # Kept for legacy diagnostics; the paper Eq. 3 state has no forecast.
-        bins = int(86400 / self.step)
-        horizon = bins if horizon is None else horizon
-        indices = int((time - self.start) // self.step)
-        prior = indices - bins + np.arange(horizon)
-        if prior.min() < 0 or prior.max() >= indices:
-            raise ValueError("insufficient causal forecast history")
-        return self.values[prior].copy()
-
 
 def profile_cost(outcome, carbon, start, left=0.0, right=None) -> tuple[float, float]:
     """Return (energy_kwh, provisional_emissions_kg) for an execution slice.
@@ -185,36 +161,6 @@ def profile_cost(outcome, carbon, start, left=0.0, right=None) -> tuple[float, f
     # The additional factor 1000 converts carbon's grams into kilograms.
     emissions_kg = np.dot(watts, intensity_seconds) / 3_600_000_000
     return float(energy_kwh), float(emissions_kg)
-
-
-def cumulative_profile(outcome, carbon, start):
-    """Return (relative_edges_seconds, cumulative_kwh, cumulative_kg).
-
-    All three arrays have equal length and cumulative arrays begin at zero.
-    Splitting at BOTH power-sample and carbon-bin edges gives an independent
-    integration route for the accounting tests and real-May diagnostics.
-    """
-    end = start + outcome.runtime
-    if start < carbon.start or end > carbon.end:
-        raise ValueError("execution tail outside carbon coverage")
-    carbon_edges = carbon.times[(carbon.times > start) & (carbon.times < end)] - start
-    edges = np.unique(np.r_[outcome.edges, carbon_edges])
-    power_indices = np.minimum(
-        np.searchsorted(outcome.edges, edges[:-1], side="right") - 1,
-        len(outcome.watts) - 1,
-    )
-    watts = outcome.watts[power_indices]
-    carbon_intensity = carbon.values[
-        np.minimum(
-            ((start + edges[:-1] - carbon.start) // carbon.step).astype(int),
-            len(carbon.values) - 1,
-        )
-    ]
-    cumulative_energy_kwh = np.r_[0.0, np.cumsum(watts * np.diff(edges) / 3_600_000)]
-    cumulative_emissions_kg = np.r_[
-        0.0, np.cumsum(watts * carbon_intensity * np.diff(edges) / 3_600_000_000)
-    ]
-    return edges, cumulative_energy_kwh, cumulative_emissions_kg
 
 
 # Dataset preparation and training-only predictors.
@@ -342,7 +288,6 @@ def prepare(root, final=False):
         return result
     carbon = read_carbon(root)
     paths = sorted((root / "data/processed").glob("*/jobs*.parquet"))
-    metadata = []
     requests = []
     outcomes = []
     used_ids = set()
@@ -359,11 +304,6 @@ def prepare(root, final=False):
     )
     for path in paths:
         print("Preparing", path.name, flush=True)
-        sha = hashlib.sha256()
-        with path.open("rb") as handle:
-            for chunk in iter(lambda: handle.read(8 * 1024 * 1024), b""):
-                sha.update(chunk)
-        metadata.append(dict(path=str(path.relative_to(root)), sha256=sha.hexdigest()))
         source_columns = [
             "job_id",
             "submit_time",
@@ -416,8 +356,6 @@ def prepare(root, final=False):
                     row["num_cores_alloc"],
                     -1.0 if gpu is None else float(gpu),
                     row["time_limit"] * 60.0,
-                    0.0,
-                    0.0,
                 )
                 profile = derive_profile(row["node_power_consumption"], start, runtime)
                 if profile is None:
@@ -457,10 +395,6 @@ def prepare(root, final=False):
     predictor_features = np.array(
         [features(job_request) for job_request in requests], np.float32
     )
-    durations = np.array([job_outcome.runtime for job_outcome in outcomes])
-    # Eq. 3 supplies JL: this reference experiment explicitly assumes known
-    # recorded duration. It does NOT claim that duration is known in production.
-    known_durations = durations
     mean_power = np.array(
         [
             (
@@ -483,26 +417,19 @@ def prepare(root, final=False):
     power_model.fit(
         predictor_features[usable_power_mask], np.log1p(mean_power[usable_power_mask])
     )
-    predicted_power = np.maximum(1.0, np.expm1(power_model.predict(predictor_features)))
-    jobs = []
-    for job_request, job_outcome, known_duration, power_estimate in zip(
-        requests, outcomes, known_durations, predicted_power
-    ):
-        if job_outcome.quality == "estimated":
-            quality["estimated_power"] += 1
-            job_outcome = replace(
-                job_outcome, watts=np.array([power_estimate], np.float32)
-            )
-        jobs.append(
-            Job(
-                replace(
-                    job_request,
-                    predicted_runtime=float(known_duration),
-                    predicted_power_w=float(power_estimate),
-                ),
-                job_outcome,
-            )
+    missing_power = np.array([outcome.quality == "estimated" for outcome in outcomes])
+    if missing_power.any():
+        estimates = np.maximum(
+            1.0, np.expm1(power_model.predict(predictor_features[missing_power]))
         )
+        for index, estimate in zip(np.flatnonzero(missing_power), estimates):
+            outcomes[index] = replace(
+                outcomes[index], watts=np.array([estimate], np.float32)
+            )
+    quality["estimated_power"] = int(missing_power.sum())
+    jobs = []
+    for request, outcome in zip(requests, outcomes):
+        jobs.append(Job(request, outcome))
     jobs.sort(key=lambda j: (j.request.submit, j.request.job_id))
     metrics = dict(
         runtime="recorded run_time; known-length/oracle simulation assumption; no runtime predictor",

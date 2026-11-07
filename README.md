@@ -147,7 +147,7 @@ To select a particular interpreter, use
 be selected with `VENV=/path/to/venv` (use it consistently for every command).
 Linting uses the focused rules in `pyproject.toml`, not every optional Ruff rule.
 
-The focused suite currently passes **119 checks**, including recorder-on/off
+The focused suite currently passes **118 checks**, including recorder-on/off
 learner equivalence, interruption recovery, and Streamlit navigation.
 
 Optional carbon plot, without training:
