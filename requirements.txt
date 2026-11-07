@@ -1,4 +1,4 @@
-# Direct dependency versions used by the verified Python 3.12.6 runtime.
+# Python 3.12 direct dependencies for running the scheduler and EDA.
 # This is a runtime snapshot, not a full transitive dependency lock.
 numpy==2.2.6
 pandas==2.2.3
@@ -6,5 +6,11 @@ pyarrow==23.0.1
 torch==2.6.0
 scikit-learn==1.9.0
 gymnasium==1.2.3
-pytest==8.4.1
 matplotlib==3.9.2
+streamlit==1.66.0
+plotly==6.3.1
+
+# Testing, formatting, and linting (used by the Makefile).
+pytest==8.4.1
+black==25.9.0
+ruff==0.12.0

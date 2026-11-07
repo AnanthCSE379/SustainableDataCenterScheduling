@@ -425,7 +425,83 @@ def export_ensemble(checkpoint, output):
 
 
 def train_ensemble(
-    bundle, run_dir, config, phase, seed, topology, days, validation_days=()
+    bundle,
+    run_dir,
+    config,
+    phase,
+    seed,
+    topology,
+    days,
+    validation_days=(),
+    *,
+    record_actions=True,
+):
+    """Train with a complete compact trace by default; always close the writer.
+
+    record_actions=False is a diagnostic equivalence-test seam, not a production
+    JSON setting. The dashboard never calls this function. Existing runs cannot
+    bypass source fingerprints or fabricate missing action history on resume.
+    """
+    from .inspection import TraceRecorder
+
+    # Invalid learning settings must fail for their original reason BEFORE any
+    # trace identity check or filesystem writes, including on diagnostic calls.
+    if (
+        topology.get("reward_mode", "paper") == "additive"
+        and config.get("reward_normalization", "none") != "none"
+    ):
+        raise ValueError(
+            "additive reward requires fixed scaling; minibatch reward normalization refused"
+        )
+    if (
+        topology.get("reward_centering", False)
+        or topology.get("reward_shaping", "none") != "none"
+    ):
+        if config.get("discount_mode", "decision") != "decision":
+            raise ValueError("shaped VC rewards require per-decision discounting")
+    if topology.get("reward_shaping", "none") != "none" and topology.get(
+        "shaping_gamma", 0.99
+    ) != config.get("gamma", 0.99):
+        raise ValueError("shaping gamma must equal the learner gamma")
+    if not record_actions:
+        return _train_ensemble(
+            bundle, run_dir, config, phase, seed, topology, days, validation_days
+        )
+    metadata = dict(
+        run_id=run_dir.name,
+        kind="training",
+        protocol=PROTOCOL,
+        config=config,
+        preferences=config["preferences"],
+        files=bundle["manifest"]["files"],
+        source=source_fingerprints(),
+        warning="Shared training actions; separate agent rewards. Emissions remain provisional.",
+    )
+    with TraceRecorder(run_dir, metadata) as recorder:
+        return _train_ensemble(
+            bundle,
+            run_dir,
+            config,
+            phase,
+            seed,
+            topology,
+            days,
+            validation_days,
+            recorder=recorder,
+        )
+
+
+def _train_ensemble(
+    bundle,
+    run_dir,
+    config,
+    phase,
+    seed,
+    topology,
+    days,
+    validation_days=(),
+    *,
+    recorder=None,
 ):
     """Train one phase/seed; return its best acceptable May checkpoint path.
 
@@ -515,6 +591,17 @@ def train_ensemble(
         failed_validations = context.get("failed_validations", 0)
         simulator = environment(day)
         simulator.load_state_dict(context["environment"])
+    if recorder is not None:
+        watermark = (
+            context.get("trace_watermark")
+            if checkpoint_path.exists()
+            else dict(phase=phase, seed=seed, iteration=0, episode=1, step=0)
+        )
+        if watermark is None:
+            raise ValueError(
+                "Checkpoint lacks full inspection history; use a fresh run"
+            )
+        recorder.reconcile(phase, seed, watermark)
     started_at = time.perf_counter()
     initial_decision_count = decision_count
 
@@ -526,45 +613,88 @@ def train_ensemble(
             else agents[0].episodes < config["episodes_per_phase"]
         )
 
+    def trace_watermark():
+        """The resumable environment may be the empty NEXT case after completion."""
+        if recorder is None:
+            return None
+        return recorder.watermark(
+            phase, seed, decision_count, agents[0].episodes + 1, simulator.steps
+        )
+
     while budget_remaining():
         # C. Choose one action by exploration or the standardized-Q ensemble.
         state, mask = simulator.observation(), simulator.mask()
-        if window_rng.random() < agents[0].epsilon:
+        if recorder is not None:
+            from .inspection import decision_snapshot
+
+            identity = recorder.begin_episode(
+                simulator, phase, seed, agents[0].episodes + 1, day, decision_count
+            )
+            before = decision_snapshot(simulator, state, mask)
+        exploration = window_rng.random() < agents[0].epsilon
+        q_details = {} if recorder is not None and not exploration else None
+        if exploration:
             action = int(window_rng.choice(np.flatnonzero(mask)))
         else:
             action = int(
                 combined_q(
-                    agents, config["training_ensemble_weights"], state, mask
+                    agents,
+                    config["training_ensemble_weights"],
+                    state,
+                    mask,
+                    diagnostics=q_details,
                 ).argmax()
             )
         next_observation, _, done, truncated, info = simulator.step(action)
         if truncated:
+            if recorder is not None:
+                recorder.mark_truncated(identity, info["reason"])
             raise ValueError(
                 "training tail crossed May boundary; no partial result accepted"
             )
         learning_components = np.asarray(info["learning_reward_components"])
+        rewards = []
         # D. Shared transition, separate preference-specific rewards and buffers.
         for agent, preference in zip(agents, config["preferences"]):
+            reward = (
+                scalarize(learning_components, preference, simulator.reward_mode)
+                + info["shaping_reward"]
+            )
+            rewards.append(reward)
             agent.steps += 1
             agent.remember(
                 state,
                 action,
-                scalarize(learning_components, preference, simulator.reward_mode)
-                + info["shaping_reward"],
+                reward,
                 next_observation,
                 done,
                 info["action_mask"],
                 minutes=1.0,
             )
         decision_count += 1
+        if recorder is not None:
+            recorder.record_action(
+                identity,
+                simulator,
+                before,
+                action,
+                info,
+                rewards,
+                iteration=decision_count,
+                exploration=exploration,
+                q_details=q_details,
+            )
         if decision_count % config["gradient_every"] == 0:
             for agent in agents:
                 agent.learn()
         if done:
             # Only complete cases decay episode-based exploration.
+            metrics = simulator.metrics()
             episode_history.append(
-                dict(iteration=decision_count, window=day, **simulator.metrics())
+                dict(iteration=decision_count, window=day, **metrics)
             )
+            if recorder is not None:
+                recorder.finish_episode(identity, metrics)
             for agent in agents:
                 agent.end_episode()
             day = str(window_rng.choice(days))
@@ -679,6 +809,7 @@ def train_ensemble(
                     environment=simulator.state_dict(),
                     window_rng=window_rng.bit_generator.state,
                     failed_validations=failed_validations,
+                    trace_watermark=trace_watermark(),
                 ),
             )
         if (
@@ -702,6 +833,7 @@ def train_ensemble(
                     environment=simulator.state_dict(),
                     window_rng=window_rng.bit_generator.state,
                     failed_validations=failed_validations,
+                    trace_watermark=trace_watermark(),
                 ),
             )
             write_json(

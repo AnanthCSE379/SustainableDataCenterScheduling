@@ -21,7 +21,7 @@ def multiplicative_reward(runtime, wait, emissions, weights):
     return carbon ** weights[0] * qos ** weights[1]
 
 
-def combined_q(agents, weights, state, mask):
+def combined_q(agents, weights, state, mask, diagnostics=None):
     """Return float[J] ensemble scores; illegal VCs receive negative infinity.
 
     For EACH agent, standardize only its legal-action Q values. Then combine
@@ -39,16 +39,35 @@ def combined_q(agents, weights, state, mask):
     ):
         raise ValueError("invalid ensemble weights/mask")
     combined_scores = np.zeros(len(mask))
+    if diagnostics is not None:
+        diagnostics.update(agent_q_values=[], agent_standardized_q=[])
     for weight, agent in zip(weights / weights.sum(), agents):
         q_values = agent.q_values(state)
         if q_values.shape != combined_scores.shape or not np.isfinite(q_values).all():
             raise ValueError("invalid agent Q scores")
         legal_q_values = q_values[mask]
+        standardized = (q_values - legal_q_values.mean()) / max(
+            legal_q_values.std(), 1e-8
+        )
+        # Preserve the original operation order (including floating-point ties).
         combined_scores += (
             weight
             * (q_values - legal_q_values.mean())
             / max(legal_q_values.std(), 1e-8)
         )
+        if diagnostics is not None:
+            diagnostics["agent_q_values"].append(q_values.tolist())
+            diagnostics["agent_standardized_q"].append(
+                [
+                    float(value) if legal else None
+                    for value, legal in zip(standardized, mask)
+                ]
+            )
+    if diagnostics is not None:
+        diagnostics["combined_scores"] = [
+            float(value) if legal else None
+            for value, legal in zip(combined_scores, mask)
+        ]
     return np.where(mask, combined_scores, -np.inf)
 
 

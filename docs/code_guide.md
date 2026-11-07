@@ -13,7 +13,9 @@ is `paper-vc-v4`. Training is paused; reading or importing code does not resume 
 6. `src/evaluate.py`: fixed routing policies, ensemble scores and comparisons.
 
 Root `train.py` is only a launcher. `eda.py` makes descriptive time-series plots.
-`tests/` contains six focused regression modules plus shared synthetic helpers.
+`dashboard.py` is the read-only Streamlit inspector; `src/inspection.py` records
+and reconstructs its traces. Section 11 explains those new contracts.
+`tests/` contains seven focused regression modules plus shared synthetic helpers.
 They do not read the real workload or launch production training. Superseded
 audit/pilot launchers are archived, not part of the supported project layout. `models/exports/d3qn.py`, if present, is the
 original reference export, not the maintained implementation.
@@ -395,3 +397,91 @@ No data/model/results folder was deleted, and training remains paused.
 Formatting/comments change source hashes when source is edited. Old experiment
 evidence identifies its original revision, not today's bytes. Do not rewrite saved
 hashes to force an old run to resume. This cleanup does not authorize training.
+
+## 11. Action traces and the Streamlit inspector
+
+Run `make dashboard` for a localhost-only, read-only viewer. `make inspect-demo`
+explicitly records one complete May earliest-finish case, without RL training or
+June evaluation. Preparation can fit a missing-power predictor if its matching
+cache is absent. Opening the viewer never prepares data, loads checkpoints,
+infers new policies, starts workers, or changes settings. The October 29 PDF is
+a dated pre-implementation snapshot; this section describes the current addition.
+
+`src.inspection.TraceRecorder` records every training action by default.
+`train_ensemble(..., record_actions=False)` is an equivalence-test seam, not a
+production JSON option. The policy, reward equations, state layout, and learner
+updates remain unchanged. `combined_q(..., diagnostics=None)` can optionally
+capture already computed Q values without extra forward passes or RNG draws.
+
+Each run stores `inspection.sqlite` (schema version 1) under its ignored result
+directory. SQLite WAL mode permits concurrent readers; batches commit every 250
+actions or two seconds, and at episode completion/checkpoints. An in-flight slow
+action may make wall-clock visibility lag longer; nothing flushes while Python
+is blocked inside a step. Readers open `mode=ro` with query_only and a consistent
+transaction; they never create or migrate databases.
+
+| Table / field | Contract |
+|---|---|
+| metadata.run | Losslessly compressed finite JSON: run ID, protocol, kind, preferences, frozen config, input/source hashes and warnings. |
+| episodes.id | `phase:seed:episode_number`; repeated visits to one day are separate episodes. |
+| episodes.initial | One compressed initial record: midnight/first-arrival/end/deadline clocks, topology, conservative warm node end times, initial observation/potential. |
+| episodes.status | partial, complete, or truncated; only complete episodes enter overall return curves. |
+| episodes.summary | Verified simulator metrics plus actual float32 agent_reward_sums and separate agent_objective_sums; truncated records contain only a rejection reason. |
+| actions keys | Unique `(phase, seed, iteration)` and `(episode_id, step)` prevent duplicate append. Step is one-based; playback zero is initial occupancy. |
+| actions.payload | Compressed current-decision metadata, raw observation, masks, per-VC candidate waits/pressure, action/exploration flag, optional Q scores, settlement info, next clock and per-agent rewards. |
+| actions.reservations | zlib-compressed structured arrays: int32 logical node, int32 node-local GPU, float64 UTC start/end; 24 uncompressed bytes per branch. |
+| context.trace_watermark | Latest training checkpoint's phase/seed/iteration/episode/step after a forced trace flush. Not present on old uninstrumented checkpoints. |
+
+Raw outcome power profiles, data bundles, replay, optimizer state, and complete
+environment snapshots are not copied into action records. Random and heuristic
+actions have no fabricated Q scores. Illegal standardized/combined scores are
+stored as null, not nonfinite JSON values. Agent rewards match float32 replay
+storage; tiny rounding relative to displayed float64 components is expected.
+
+Latest-checkpoint recovery deletes only the uncheckpointed suffix of that
+phase/seed and validates that the saved prefix is complete. Missing trace rows
+or absent watermarks are an error, never permission to reconstruct an invented
+history. Normal retention is every episode with no automatic pruning. Trace
+write/commit failures propagate and stop instrumented training. Existing worker
+locks and strict source/config/input fingerprint checks remain in force.
+
+`read_overview()` reads episode totals without loading actions. `read_episode()`
+reads one complete committed prefix. `reconstruct()` independently checks branch
+geometry/nonoverlap and computes all VCs from initial occupancy plus only the
+selected prefix. States use half-open [start,end) execution. It distinguishes
+waiting, partially running, running, and completed jobs. The current runtime
+oracle and provisional power/resource assumptions still apply.
+
+Two playback clocks are available: just after the selected assignment at its
+arrival timestamp, or after advancing to the next arrival/final drain. Physical
+idle slots may include reserved gaps: the separately shown release-heap available
+count is the simulator's conservative notion. Warm node occupancy appears
+separately. Full-job settled carbon is retrospective, not electricity consumed
+so far at the displayed clock. Future rows never enter past queue reconstruction.
+
+Overview curves are partitioned by phase/seed and show each agent's episode
+sum, optional job mean, and cumulative sum. Episode curves show full recorded
+context with a selected-prefix marker. Reward types never mix business utility
+with centered/shaped feedback or physical carbon. The three agents share one
+schedule. Legacy summaries show only available stored fields: nonlinear scalar
+returns and full queue histories cannot be recovered from component means.
+
+Tables explicitly page all rows. Timelines draw only the current queue page,
+group equal branch intervals, and link to exact paged node/GPU assignments.
+Refreshing the overview does not reset playback controls. The catalog refresh
+discovers newly started episodes. Storage figures include the live WAL.
+
+Tests in `tests/test_inspection.py` cover both clocks at every synthetic action,
+simultaneous arrivals, boundaries, warm reservations, partial branches, draining,
+exact histograms/returns, no future prefix leakage, readonly concurrent readers,
+unknown/corrupt schemas, crash suffix rollback, recorder-on/off weight/Adam/
+replay/RNG equivalence, old missing-trace refusal, and Streamlit navigation.
+The real May diagnostic checks identical assignments/metrics versus unrecorded
+earliest-finish and independently verifies its final drain. Its report records
+timing limitations, measured size, full-run size projection, and provenance.
+
+A completed `make inspect-demo` is a reuse operation, not a new benchmark. To
+generate a diagnostic after changing source/settings, explicitly choose a new
+identity, for example `.venv/bin/python -B -m src.inspection --record-diagnostic
+--run-id dashboard-may-review2`. Do not overwrite the old evidence. Production
+training stays paused until a separate explicit launch with a fresh run ID.

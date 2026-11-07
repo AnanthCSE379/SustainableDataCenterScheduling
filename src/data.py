@@ -12,6 +12,14 @@ See docs/code_guide.md for source columns, cache keys and limitations.
 
 from dataclasses import dataclass
 import numpy as np
+from dataclasses import replace
+from pathlib import Path
+import hashlib
+import json
+import pickle
+import pandas as pd
+import pyarrow.parquet as pq
+from sklearn.ensemble import HistGradientBoostingRegressor
 
 
 @dataclass(frozen=True)
@@ -210,17 +218,6 @@ def cumulative_profile(outcome, carbon, start):
 
 
 # Dataset preparation and training-only predictors.
-from dataclasses import replace
-from pathlib import Path
-import hashlib
-import json
-import pickle
-import numpy as np
-import pandas as pd
-import pyarrow.parquet as pq
-from sklearn.ensemble import HistGradientBoostingRegressor
-
-
 def timestamp(value):
     """Convert a UTC date string such as '2021-05-01' into Unix seconds."""
     return pd.Timestamp(value, tz="UTC").timestamp()
