@@ -18,202 +18,7 @@ from torch import nn
 from torch.nn import functional as F
 
 
-@dataclass(frozen=True)
-class D3QNConfig:
-    """Learning settings; see docs/code_guide.md for every field's meaning/unit.
-
-    Replay budgets count transitions. Gamma discounts one arrival decision in
-    v4; epsilon decays once per completed daily case. target_update='paper'
-    weights OLD target by tau; 'standard' weights NEW online parameters by tau.
-    """
-
-    # Decision discount and Adam step size.
-    gamma: float = 0.99
-    learning_rate: float = 1e-4
-    replay_capacity: int = 100_000
-    batch_size: int = 128
-    learning_starts: int = 1_000
-    epsilon_start: float = 0.4
-    epsilon_min: float = 0.1
-    epsilon_schedule: str = "multiplicative"
-    epsilon_decay: float = 0.995
-    # Retained to reproduce checkpoints made with the original linear schedule.
-    epsilon_steps: int = 100_000
-    tau: float = 0.01
-    target_update: str = "paper"
-    reward_normalization: str = "none"
-    discount_mode: str = "decision"
-    seed: int = 0
-    # Shared-trunk widths, followed by widths in EACH value/advantage branch.
-    hidden: tuple[int, ...] = (128, 128, 128)
-    heads: tuple[int, ...] = (64, 32)
-    # One fixed positive divisor per observation feature; None means no scaling.
-    input_scale: tuple[float, ...] | None = None
-
-    def __post_init__(self):
-        """Reject invalid replay budgets, schedules, discounts and input divisors."""
-        if not (0 < self.gamma <= 1 and np.isfinite(self.gamma)):
-            raise ValueError("invalid gamma")
-        if not (0 < self.learning_rate and np.isfinite(self.learning_rate)):
-            raise ValueError("invalid learning rate")
-        if not (1 <= self.batch_size <= self.learning_starts <= self.replay_capacity):
-            raise ValueError(
-                "batch_size <= learning_starts <= replay_capacity required"
-            )
-        if not (0 <= self.epsilon_min <= self.epsilon_start <= 1):
-            raise ValueError("invalid exploration bounds")
-        if self.epsilon_schedule not in ("linear", "multiplicative"):
-            raise ValueError("unknown exploration schedule")
-        if not np.isfinite(self.epsilon_decay) or not 0 < self.epsilon_decay <= 1:
-            raise ValueError("epsilon_decay must be finite and in (0, 1]")
-        if self.epsilon_steps < 1 or not 0 < self.tau <= 1:
-            raise ValueError("invalid schedule or target update")
-        if self.target_update not in (
-            "paper",
-            "standard",
-        ) or self.reward_normalization not in ("batch_zscore", "none"):
-            raise ValueError("invalid target/reward convention")
-        if self.discount_mode not in ("decision", "elapsed"):
-            raise ValueError("invalid discount clock")
-        if not self.hidden or any(n < 1 for n in (*self.hidden, *self.heads)):
-            raise ValueError("invalid network widths")
-        if self.input_scale is not None and (
-            not np.isfinite(self.input_scale).all()
-            or np.any(np.asarray(self.input_scale) <= 0)
-        ):
-            raise ValueError("input scales must be positive and finite")
-
-
-def mlp(widths):
-    """Build Linear/ReLU layers from widths, leaving the output layer linear."""
-    layers = []
-    for layer_index, (input_width, output_width) in enumerate(zip(widths, widths[1:])):
-        layers.append(nn.Linear(input_width, output_width))
-        if layer_index < len(widths) - 2:
-            layers.append(nn.ReLU())
-    return nn.Sequential(*layers)
-
-
-class DuelingNetwork(nn.Module):
-    """Shared trunk plus value/advantage branches; output is float[B, J].
-
-    Q(s,a) = V(s) + A(s,a) - mean_a A(s,a). The mean uses every action;
-    legality is applied separately during action choice and target choice.
-    """
-
-    def __init__(
-        self, states, actions, hidden=(128, 128, 128), heads=(64, 32), input_scale=None
-    ):
-        super().__init__()
-        scale = (
-            torch.ones(states)
-            if input_scale is None
-            else torch.as_tensor(input_scale, dtype=torch.float32)
-        )
-        if (
-            scale.shape != (states,)
-            or not torch.isfinite(scale).all()
-            or not (scale > 0).all()
-        ):
-            raise ValueError(
-                "one positive finite input scale per state feature required"
-            )
-        # Reconstructed from config, not a new key in legacy weight dictionaries.
-        self.register_buffer("input_scale", scale, persistent=False)
-        self.trunk = nn.Sequential(mlp((states, *hidden)), nn.ReLU())
-        self.value = mlp((hidden[-1], *heads, 1))
-        self.advantage = mlp((hidden[-1], *heads, actions))
-
-    def forward(self, state):
-        """Scale float[B,F] input and return one Q estimate per VC for each row."""
-        shared_features = self.trunk(state / self.input_scale)
-        advantages = self.advantage(shared_features)
-        return (
-            self.value(shared_features) + advantages - advantages.mean(-1, keepdim=True)
-        )
-
-
-class ReplayBuffer:
-    """Indexed circular storage; no full-buffer conversion during sampling.
-
-    Capacity C, feature count F and VC count J give these array schemas:
-        states/next_states: float32[C,F]
-        actions: int64[C], zero-based VC indices
-        rewards: float32[C], actual shaped/centered learner reward
-        terminated: bool[C], True only at complete-case termination
-        masks: bool[C,J], legal actions in NEXT state, not current state
-        minutes: float32[C], legacy-named discount exponent; v4 always stores 1
-
-    position is the next write index; size counts valid entries. append copies
-    into owned arrays, and fancy-indexed samples are copies, not mutable views.
-    """
-
-    def __init__(self, capacity, states, actions, seed):
-        self.capacity, self.position, self.size = capacity, 0, 0
-        self.rng = np.random.default_rng(seed)
-        self.arrays = dict(
-            states=np.zeros((capacity, states), np.float32),
-            next_states=np.zeros((capacity, states), np.float32),
-            actions=np.zeros(capacity, np.int64),
-            rewards=np.zeros(capacity, np.float32),
-            terminated=np.zeros(capacity, bool),
-            minutes=np.ones(capacity, np.float32),
-            masks=np.ones((capacity, actions), bool),
-        )
-
-    def append(self, **values):
-        """Copy one validated transition into position and advance with wraparound."""
-        for name, value in values.items():
-            self.arrays[name][self.position] = value
-        self.position = (self.position + 1) % self.capacity
-        self.size = min(self.size + 1, self.capacity)
-
-    def sample(self, count):
-        """Return count independently sampled rows WITH replacement."""
-        if count > self.size:
-            raise ValueError("not enough replay entries")
-        indices = self.rng.integers(0, self.size, size=count)
-        return {name: value[indices] for name, value in self.arrays.items()}
-
-    def state_dict(self):
-        """Save valid arrays, circular position/size and replay RNG state only."""
-        return dict(
-            arrays={k: v[: self.size].copy() for k, v in self.arrays.items()},
-            position=self.position,
-            size=self.size,
-            rng=self.rng.bit_generator.state,
-        )
-
-    def load_state_dict(self, state):
-        """Restore arrays and sampling position/RNG into an equal-capacity buffer."""
-        self.position, self.size = state["position"], state["size"]
-        for key, value in state["arrays"].items():
-            self.arrays[key][: self.size] = value
-        self.rng.bit_generator.state = state["rng"]
-
-
-@torch.no_grad()
-def double_target(
-    online, target, next_states, masks, rewards, terminated, minutes, gamma
-):
-    """Compute float[B] Double-DQN targets without target-network gradients.
-
-    Online Q chooses the best LEGAL next action; target Q evaluates it.
-    next_states is float[B,F], masks is bool[B,J], other vectors have B values.
-    The legacy minutes parameter is an exponent: v4 passes ones, yielding
-    reward + gamma*next_Q. True terminals receive only their immediate reward.
-    """
-    # Terminal transitions need no legal successor; make their placeholder safe.
-    safe_masks = masks.clone()
-    safe_masks[terminated] = True
-    next_actions = online(next_states).masked_fill(~safe_masks, -torch.inf).argmax(1)
-    next_q_values = target(next_states).gather(1, next_actions[:, None]).squeeze(1)
-    next_q_values = torch.where(
-        terminated, torch.zeros_like(next_q_values), next_q_values
-    )
-    return rewards + torch.pow(gamma, minutes) * next_q_values
-
-
+# CORE: D3QN learner
 class D3QN:
     """One learner: online/target networks, Adam and independently sampled replay.
 
@@ -222,6 +27,7 @@ class D3QN:
     last_diagnostics is logging only, not required optimizer/resume state.
     """
 
+    # CORE: initialise the learner and process a transition
     def __init__(self, states, actions, config=None):
         self.config = config or D3QNConfig()
         self.states, self.actions = states, actions
@@ -250,42 +56,6 @@ class D3QN:
         )
         self.steps = self.updates = self.episodes = 0
         self.last_diagnostics = {}
-
-    @property
-    def epsilon(self):
-        """Current exploration probability; reading it does not advance a schedule."""
-        if self.config.epsilon_schedule == "multiplicative":
-            return max(
-                self.config.epsilon_min,
-                self.config.epsilon_start * self.config.epsilon_decay**self.episodes,
-            )
-        progress = min(1.0, self.steps / self.config.epsilon_steps)
-        return self.config.epsilon_start + progress * (
-            self.config.epsilon_min - self.config.epsilon_start
-        )
-
-    def end_episode(self):
-        """Decay paper-style exploration once per completed workload pass.
-
-        The routing simulator uses one day of arrivals per episode.
-        """
-        self.episodes += 1
-
-    def validate_state(self, state):
-        """Return finite float32[F] input or reject a shape/value mismatch."""
-        value = np.asarray(state, np.float32)
-        if value.shape != (self.states,) or not np.isfinite(value).all():
-            raise ValueError(
-                "observation must have the expected shape and finite values"
-            )
-        return value
-
-    def validate_mask(self, mask, terminal=False):
-        """Return bool[J]; only terminal NEXT-state masks may be entirely False."""
-        value = np.asarray(mask, bool)
-        if value.shape != (self.actions,) or (not terminal and not value.any()):
-            raise ValueError("invalid action mask")
-        return value
 
     @torch.no_grad()
     def q_values(self, state):
@@ -396,6 +166,44 @@ class D3QN:
         )
         return loss.item()
 
+    # CORE: exploration schedule
+    @property
+    def epsilon(self):
+        """Current exploration probability; reading it does not advance a schedule."""
+        if self.config.epsilon_schedule == "multiplicative":
+            return max(
+                self.config.epsilon_min,
+                self.config.epsilon_start * self.config.epsilon_decay**self.episodes,
+            )
+        progress = min(1.0, self.steps / self.config.epsilon_steps)
+        return self.config.epsilon_start + progress * (
+            self.config.epsilon_min - self.config.epsilon_start
+        )
+
+    def end_episode(self):
+        """Decay paper-style exploration once per completed workload pass.
+
+        The routing simulator uses one day of arrivals per episode.
+        """
+        self.episodes += 1
+
+    # MISCELLANEOUS: input checks and checkpoint payloads
+    def validate_state(self, state):
+        """Return finite float32[F] input or reject a shape/value mismatch."""
+        value = np.asarray(state, np.float32)
+        if value.shape != (self.states,) or not np.isfinite(value).all():
+            raise ValueError(
+                "observation must have the expected shape and finite values"
+            )
+        return value
+
+    def validate_mask(self, mask, terminal=False):
+        """Return bool[J]; only terminal NEXT-state masks may be entirely False."""
+        value = np.asarray(mask, bool)
+        if value.shape != (self.actions,) or (not terminal and not value.any()):
+            raise ValueError("invalid action mask")
+        return value
+
     def checkpoint_payload(self):
         """Return weights, Adam, replay, counters and RNG for the ensemble save.
 
@@ -430,6 +238,204 @@ class D3QN:
         agent.steps, agent.updates = data["steps"], data["updates"]
         agent.episodes = data["episodes"]
         return agent
+
+
+# CORE: Double-DQN target, network, and replay buffer
+@torch.no_grad()
+def double_target(
+    online, target, next_states, masks, rewards, terminated, minutes, gamma
+):
+    """Compute float[B] Double-DQN targets without target-network gradients.
+
+    Online Q chooses the best LEGAL next action; target Q evaluates it.
+    next_states is float[B,F], masks is bool[B,J], other vectors have B values.
+    The legacy minutes parameter is an exponent: v4 passes ones, yielding
+    reward + gamma*next_Q. True terminals receive only their immediate reward.
+    """
+    # Terminal transitions need no legal successor; make their placeholder safe.
+    safe_masks = masks.clone()
+    safe_masks[terminated] = True
+    next_actions = online(next_states).masked_fill(~safe_masks, -torch.inf).argmax(1)
+    next_q_values = target(next_states).gather(1, next_actions[:, None]).squeeze(1)
+    next_q_values = torch.where(
+        terminated, torch.zeros_like(next_q_values), next_q_values
+    )
+    return rewards + torch.pow(gamma, minutes) * next_q_values
+
+
+class DuelingNetwork(nn.Module):
+    """Shared trunk plus value/advantage branches; output is float[B, J].
+
+    Q(s,a) = V(s) + A(s,a) - mean_a A(s,a). The mean uses every action;
+    legality is applied separately during action choice and target choice.
+    """
+
+    def __init__(
+        self, states, actions, hidden=(128, 128, 128), heads=(64, 32), input_scale=None
+    ):
+        super().__init__()
+        scale = (
+            torch.ones(states)
+            if input_scale is None
+            else torch.as_tensor(input_scale, dtype=torch.float32)
+        )
+        if (
+            scale.shape != (states,)
+            or not torch.isfinite(scale).all()
+            or not (scale > 0).all()
+        ):
+            raise ValueError(
+                "one positive finite input scale per state feature required"
+            )
+        # Reconstructed from config, not a new key in legacy weight dictionaries.
+        self.register_buffer("input_scale", scale, persistent=False)
+        self.trunk = nn.Sequential(mlp((states, *hidden)), nn.ReLU())
+        self.value = mlp((hidden[-1], *heads, 1))
+        self.advantage = mlp((hidden[-1], *heads, actions))
+
+    def forward(self, state):
+        """Scale float[B,F] input and return one Q estimate per VC for each row."""
+        shared_features = self.trunk(state / self.input_scale)
+        advantages = self.advantage(shared_features)
+        return (
+            self.value(shared_features) + advantages - advantages.mean(-1, keepdim=True)
+        )
+
+
+def mlp(widths):
+    """Build Linear/ReLU layers from widths, leaving the output layer linear."""
+    layers = []
+    for layer_index, (input_width, output_width) in enumerate(zip(widths, widths[1:])):
+        layers.append(nn.Linear(input_width, output_width))
+        if layer_index < len(widths) - 2:
+            layers.append(nn.ReLU())
+    return nn.Sequential(*layers)
+
+
+class ReplayBuffer:
+    """Indexed circular storage; no full-buffer conversion during sampling.
+
+    Capacity C, feature count F and VC count J give these array schemas:
+        states/next_states: float32[C,F]
+        actions: int64[C], zero-based VC indices
+        rewards: float32[C], actual shaped/centered learner reward
+        terminated: bool[C], True only at complete-case termination
+        masks: bool[C,J], legal actions in NEXT state, not current state
+        minutes: float32[C], legacy-named discount exponent; v4 always stores 1
+
+    position is the next write index; size counts valid entries. append copies
+    into owned arrays, and fancy-indexed samples are copies, not mutable views.
+    """
+
+    def __init__(self, capacity, states, actions, seed):
+        self.capacity, self.position, self.size = capacity, 0, 0
+        self.rng = np.random.default_rng(seed)
+        self.arrays = dict(
+            states=np.zeros((capacity, states), np.float32),
+            next_states=np.zeros((capacity, states), np.float32),
+            actions=np.zeros(capacity, np.int64),
+            rewards=np.zeros(capacity, np.float32),
+            terminated=np.zeros(capacity, bool),
+            minutes=np.ones(capacity, np.float32),
+            masks=np.ones((capacity, actions), bool),
+        )
+
+    def append(self, **values):
+        """Copy one validated transition into position and advance with wraparound."""
+        for name, value in values.items():
+            self.arrays[name][self.position] = value
+        self.position = (self.position + 1) % self.capacity
+        self.size = min(self.size + 1, self.capacity)
+
+    def sample(self, count):
+        """Return count independently sampled rows WITH replacement."""
+        if count > self.size:
+            raise ValueError("not enough replay entries")
+        indices = self.rng.integers(0, self.size, size=count)
+        return {name: value[indices] for name, value in self.arrays.items()}
+
+    def state_dict(self):
+        """Save valid arrays, circular position/size and replay RNG state only."""
+        return dict(
+            arrays={k: v[: self.size].copy() for k, v in self.arrays.items()},
+            position=self.position,
+            size=self.size,
+            rng=self.rng.bit_generator.state,
+        )
+
+    def load_state_dict(self, state):
+        """Restore arrays and sampling position/RNG into an equal-capacity buffer."""
+        self.position, self.size = state["position"], state["size"]
+        for key, value in state["arrays"].items():
+            self.arrays[key][: self.size] = value
+        self.rng.bit_generator.state = state["rng"]
+
+
+# MISCELLANEOUS: learner settings and inference-only model
+@dataclass(frozen=True)
+class D3QNConfig:
+    """Learning settings; see docs/code_guide.md for every field's meaning/unit.
+
+    Replay budgets count transitions. Gamma discounts one arrival decision in
+    v4; epsilon decays once per completed daily case. target_update='paper'
+    weights OLD target by tau; 'standard' weights NEW online parameters by tau.
+    """
+
+    # Decision discount and Adam step size.
+    gamma: float = 0.99
+    learning_rate: float = 1e-4
+    replay_capacity: int = 100_000
+    batch_size: int = 128
+    learning_starts: int = 1_000
+    epsilon_start: float = 0.4
+    epsilon_min: float = 0.1
+    epsilon_schedule: str = "multiplicative"
+    epsilon_decay: float = 0.995
+    # Retained to reproduce checkpoints made with the original linear schedule.
+    epsilon_steps: int = 100_000
+    tau: float = 0.01
+    target_update: str = "paper"
+    reward_normalization: str = "none"
+    discount_mode: str = "decision"
+    seed: int = 0
+    # Shared-trunk widths, followed by widths in EACH value/advantage branch.
+    hidden: tuple[int, ...] = (128, 128, 128)
+    heads: tuple[int, ...] = (64, 32)
+    # One fixed positive divisor per observation feature; None means no scaling.
+    input_scale: tuple[float, ...] | None = None
+
+    def __post_init__(self):
+        """Reject invalid replay budgets, schedules, discounts and input divisors."""
+        if not (0 < self.gamma <= 1 and np.isfinite(self.gamma)):
+            raise ValueError("invalid gamma")
+        if not (0 < self.learning_rate and np.isfinite(self.learning_rate)):
+            raise ValueError("invalid learning rate")
+        if not (1 <= self.batch_size <= self.learning_starts <= self.replay_capacity):
+            raise ValueError(
+                "batch_size <= learning_starts <= replay_capacity required"
+            )
+        if not (0 <= self.epsilon_min <= self.epsilon_start <= 1):
+            raise ValueError("invalid exploration bounds")
+        if self.epsilon_schedule not in ("linear", "multiplicative"):
+            raise ValueError("unknown exploration schedule")
+        if not np.isfinite(self.epsilon_decay) or not 0 < self.epsilon_decay <= 1:
+            raise ValueError("epsilon_decay must be finite and in (0, 1]")
+        if self.epsilon_steps < 1 or not 0 < self.tau <= 1:
+            raise ValueError("invalid schedule or target update")
+        if self.target_update not in (
+            "paper",
+            "standard",
+        ) or self.reward_normalization not in ("batch_zscore", "none"):
+            raise ValueError("invalid target/reward convention")
+        if self.discount_mode not in ("decision", "elapsed"):
+            raise ValueError("invalid discount clock")
+        if not self.hidden or any(n < 1 for n in (*self.hidden, *self.heads)):
+            raise ValueError("invalid network widths")
+        if self.input_scale is not None and (
+            not np.isfinite(self.input_scale).all()
+            or np.any(np.asarray(self.input_scale) <= 0)
+        ):
+            raise ValueError("input scales must be positive and finite")
 
 
 class InferenceAgent:

@@ -21,6 +21,7 @@ import pyarrow.parquet as pq
 from sklearn.ensemble import HistGradientBoostingRegressor
 
 
+# CORE: job records
 @dataclass(frozen=True)
 class Request:
     """Job inputs; not all fields are policy observations.
@@ -75,184 +76,7 @@ class Job:
     outcome: Outcome
 
 
-class Carbon:
-    """A complete, regularly sampled carbon-intensity series.
-
-    times[k]: UTC Unix seconds at the start of bin k, shape (number_of_bins,).
-    values[k]: gCO2eq/kWh held constant over that bin.
-    prefix[k]: accumulated intensity-seconds before bin k, starting at zero.
-    Coverage is [start, end); the primitive also accepts the exact end boundary.
-    """
-
-    def __init__(self, times, values):
-        self.times = np.asarray(times, float)
-        self.values = np.asarray(values, float)
-        if len(self.times) < 2 or len(self.times) != len(self.values):
-            raise ValueError("invalid carbon series")
-        if (
-            not np.isfinite(self.times).all()
-            or not np.all(np.diff(self.times) == self.step)
-            or self.step not in (300, 900, 1800)
-            or not np.isfinite(self.values).all()
-            or (self.values < 0).any()
-        ):
-            raise ValueError(
-                "carbon series requires complete, finite 5/15/30-minute records"
-            )
-        self.start, self.end = self.times[0], self.times[-1] + self.step
-        self.prefix = np.r_[0.0, np.cumsum(self.values * self.step)]
-
-    @property
-    def step(self):
-        """Bin duration in seconds, including for older cached Carbon objects."""
-        # Also works for old local pickles without changing their bin width.
-        return float(self.times[1] - self.times[0])
-
-    def at(self, time):
-        """Return the bin's intensity in gCO2eq/kWh at a covered UTC instant."""
-        if not self.start <= time < self.end:
-            raise ValueError("carbon timestamp outside coverage")
-        return float(self.values[int((time - self.start) // self.step)])
-
-    def primitive(self, times):
-        """Integrate intensity from coverage start to each UTC timestamp.
-
-        Result units are (gCO2eq/kWh) × seconds, not emissions. Multiplication
-        by job power and the conversion in profile_cost() produces kilograms.
-        """
-        times = np.asarray(times)
-        if (times < self.start).any() or (times > self.end).any():
-            raise ValueError("carbon integration outside coverage")
-        indices = np.minimum(
-            ((times - self.start) // self.step).astype(int), len(self.values) - 1
-        )
-        return self.prefix[indices] + self.values[indices] * (
-            times - self.times[indices]
-        )
-
-
-def profile_cost(outcome, carbon, start, left=0.0, right=None) -> tuple[float, float]:
-    """Return (energy_kwh, provisional_emissions_kg) for an execution slice.
-
-    start is the simulated UTC execution start. left/right are offsets in
-    seconds since that start; None means the full runtime. Power is constant
-    on each profile interval, while Carbon.primitive handles carbon-bin edges.
-    No CPU/memory power is added to the supplied node-total profile.
-    """
-    right = outcome.runtime if right is None else min(right, outcome.runtime)
-    left = max(0.0, left)
-    if right <= left:
-        return 0.0, 0.0
-    interval_starts = np.maximum(outcome.edges[:-1], left)
-    interval_ends = np.minimum(outcome.edges[1:], right)
-    nonempty_intervals = interval_ends > interval_starts
-    watts = outcome.watts[nonempty_intervals]
-    # W × seconds / (1000 W/kW × 3600 seconds/hour) = kWh.
-    energy_kwh = (
-        np.dot(
-            watts,
-            interval_ends[nonempty_intervals] - interval_starts[nonempty_intervals],
-        )
-        / 3_600_000
-    )
-    intensity_seconds = carbon.primitive(
-        start + interval_ends[nonempty_intervals]
-    ) - carbon.primitive(start + interval_starts[nonempty_intervals])
-    # The additional factor 1000 converts carbon's grams into kilograms.
-    emissions_kg = np.dot(watts, intensity_seconds) / 3_600_000_000
-    return float(energy_kwh), float(emissions_kg)
-
-
-# Dataset preparation and training-only predictors.
-def timestamp(value):
-    """Convert a UTC date string such as '2021-05-01' into Unix seconds."""
-    return pd.Timestamp(value, tz="UTC").timestamp()
-
-
-def features(request):
-    """Return the seven features used only by the missing-power predictor.
-
-    Order: log1p(nodes), log1p(cores), log1p(nonnegative GPUs), missing-GPU flag,
-    log1p(time limit in seconds), sin(arrival time), cos(arrival time).
-    This vector is NOT the D3QN observation; the environment builds that separately.
-    """
-    arrival_angle_radians = (request.submit % 86400) / 86400 * 2 * np.pi
-    return [
-        np.log1p(request.nodes),
-        np.log1p(request.cores),
-        np.log1p(max(0, request.gpus)),
-        float(request.gpus < 0),
-        np.log1p(request.walltime),
-        np.sin(arrival_angle_radians),
-        np.cos(arrival_angle_radians),
-    ]
-
-
-def derive_profile(values, start, runtime):
-    """Provisional 20s grid, honoring UTC sample alignment, not stretching arrays."""
-    values = np.array([np.nan if v is None else v for v in (values or [])], dtype=float)
-    first_sample_offset = np.ceil(start / 20) * 20 - start
-    expected_sample_count = max(
-        0, int(np.floor((runtime - first_sample_offset) / 20)) + 1
-    )
-    if (
-        len(values) != expected_sample_count
-        or not len(values)
-        or np.isfinite(values).mean() < 0.9
-        or (values < 0).any()
-    ):
-        return None
-    finite_samples = np.isfinite(values)
-    values = np.interp(
-        np.arange(len(values)), np.flatnonzero(finite_samples), values[finite_samples]
-    )
-    # Samples denote power at their timestamps. Extend first/last to actual
-    # execution boundaries, retaining each interior UTC offset.
-    edges = np.r_[0.0, first_sample_offset + np.arange(1, len(values)) * 20, runtime]
-    # A reading exactly at completion has zero duration, not an extra 20s
-    # interval. Drop that zero-width interval rather than rejecting the trace.
-    positive_intervals = np.diff(edges) > 0
-    return np.r_[0.0, edges[1:][positive_intervals]], values[positive_intervals].astype(
-        np.float32
-    )
-
-
-def input_fingerprints(root):
-    """List {path, sha256} for each input table and the carbon file.
-
-    Paths are relative to the project root. These hashes protect cache/resume
-    reproducibility; a changed source must not silently reuse old experiments.
-    """
-    root = Path(root)
-    paths = sorted((root / "data/processed").glob("*/jobs*.parquet"))
-    paths += [root / "data/external/carbon_emissions_data_15m.csv"]
-    records = []
-    for path in paths:
-        digest = hashlib.sha256()
-        with path.open("rb") as handle:
-            for chunk in iter(lambda: handle.read(8 * 1024 * 1024), b""):
-                digest.update(chunk)
-        records.append(
-            dict(path=str(path.relative_to(root)), sha256=digest.hexdigest())
-        )
-    return records
-
-
-def read_carbon(root):
-    """Read datetime/carbonIntensity/zone from the external IT-NO carbon file.
-
-    The historical filename contains '15m', but actual cadence is validated
-    from timestamps and can be five minutes. Never infer cadence from the name.
-    """
-    frame = pd.read_csv(Path(root) / "data/external/carbon_emissions_data_15m.csv")
-    if frame.zone.nunique() != 1 or frame.zone.iloc[0] != "IT-NO":
-        raise ValueError("expected IT-NO carbon only")
-    return Carbon(
-        pd.to_datetime(frame.datetime, utc=True).astype("int64").to_numpy() / 1e9,
-        frame.carbonIntensity.to_numpy(),
-    )
-
-
+# CORE: prepare the simulator inputs
 def prepare(root, final=False):
     """Load a saved prepared-data bundle, or build it from the source tables.
 
@@ -272,6 +96,7 @@ def prepare(root, final=False):
     Cache format stays vc_v3 for backward compatibility; training protocol v4
     does not duplicate or rename these immutable data files.
     """
+    # MISCELLANEOUS: reuse the prepared data when its input hashes still match.
     root = Path(root)
     cache = root / "results/cache"
     cache.mkdir(parents=True, exist_ok=True)
@@ -286,6 +111,7 @@ def prepare(root, final=False):
                 "job/carbon inputs changed: use a new preparation cache; old results were not modified"
             )
         return result
+    # CORE: load the input data and build a Request and Outcome for each job.
     carbon = read_carbon(root)
     paths = sorted((root / "data/processed").glob("*/jobs*.parquet"))
     requests = []
@@ -380,6 +206,7 @@ def prepare(root, final=False):
                     )
                 requests.append(request)
                 outcomes.append(outcome)
+    # CORE: fit on eligible May jobs and fill missing power profiles.
     capacity = len(nodes)
     print("Fitting May power predictor", tag, "records", len(requests), flush=True)
     # Outcomes finishing beyond the fitting cutoff are purged, even if submitted
@@ -431,6 +258,7 @@ def prepare(root, final=False):
     for request, outcome in zip(requests, outcomes):
         jobs.append(Job(request, outcome))
     jobs.sort(key=lambda j: (j.request.submit, j.request.job_id))
+    # MISCELLANEOUS: save the prepared data, predictor, and provenance.
     metrics = dict(
         runtime="recorded run_time; known-length/oracle simulation assumption; no runtime predictor",
         carbon_bin_seconds=carbon.step,
@@ -474,3 +302,183 @@ def prepare(root, final=False):
         json.dumps(manifest, indent=2) + "\n"
     )
     return result
+
+
+# CORE: energy and carbon accounting
+def profile_cost(outcome, carbon, start, left=0.0, right=None) -> tuple[float, float]:
+    """Return (energy_kwh, provisional_emissions_kg) for an execution slice.
+
+    start is the simulated UTC execution start. left/right are offsets in
+    seconds since that start; None means the full runtime. Power is constant
+    on each profile interval, while Carbon.primitive handles carbon-bin edges.
+    No CPU/memory power is added to the supplied node-total profile.
+    """
+    right = outcome.runtime if right is None else min(right, outcome.runtime)
+    left = max(0.0, left)
+    if right <= left:
+        return 0.0, 0.0
+    interval_starts = np.maximum(outcome.edges[:-1], left)
+    interval_ends = np.minimum(outcome.edges[1:], right)
+    nonempty_intervals = interval_ends > interval_starts
+    watts = outcome.watts[nonempty_intervals]
+    # W × seconds / (1000 W/kW × 3600 seconds/hour) = kWh.
+    energy_kwh = (
+        np.dot(
+            watts,
+            interval_ends[nonempty_intervals] - interval_starts[nonempty_intervals],
+        )
+        / 3_600_000
+    )
+    intensity_seconds = carbon.primitive(
+        start + interval_ends[nonempty_intervals]
+    ) - carbon.primitive(start + interval_starts[nonempty_intervals])
+    # The additional factor 1000 converts carbon's grams into kilograms.
+    emissions_kg = np.dot(watts, intensity_seconds) / 3_600_000_000
+    return float(energy_kwh), float(emissions_kg)
+
+
+class Carbon:
+    """A complete, regularly sampled carbon-intensity series.
+
+    times[k]: UTC Unix seconds at the start of bin k, shape (number_of_bins,).
+    values[k]: gCO2eq/kWh held constant over that bin.
+    prefix[k]: accumulated intensity-seconds before bin k, starting at zero.
+    Coverage is [start, end); the primitive also accepts the exact end boundary.
+    """
+
+    def __init__(self, times, values):
+        self.times = np.asarray(times, float)
+        self.values = np.asarray(values, float)
+        if len(self.times) < 2 or len(self.times) != len(self.values):
+            raise ValueError("invalid carbon series")
+        if (
+            not np.isfinite(self.times).all()
+            or not np.all(np.diff(self.times) == self.step)
+            or self.step not in (300, 900, 1800)
+            or not np.isfinite(self.values).all()
+            or (self.values < 0).any()
+        ):
+            raise ValueError(
+                "carbon series requires complete, finite 5/15/30-minute records"
+            )
+        self.start, self.end = self.times[0], self.times[-1] + self.step
+        self.prefix = np.r_[0.0, np.cumsum(self.values * self.step)]
+
+    @property
+    def step(self):
+        """Bin duration in seconds, including for older cached Carbon objects."""
+        # Also works for old local pickles without changing their bin width.
+        return float(self.times[1] - self.times[0])
+
+    def at(self, time):
+        """Return the bin's intensity in gCO2eq/kWh at a covered UTC instant."""
+        if not self.start <= time < self.end:
+            raise ValueError("carbon timestamp outside coverage")
+        return float(self.values[int((time - self.start) // self.step)])
+
+    def primitive(self, times):
+        """Integrate intensity from coverage start to each UTC timestamp.
+
+        Result units are (gCO2eq/kWh) × seconds, not emissions. Multiplication
+        by job power and the conversion in profile_cost() produces kilograms.
+        """
+        times = np.asarray(times)
+        if (times < self.start).any() or (times > self.end).any():
+            raise ValueError("carbon integration outside coverage")
+        indices = np.minimum(
+            ((times - self.start) // self.step).astype(int), len(self.values) - 1
+        )
+        return self.prefix[indices] + self.values[indices] * (
+            times - self.times[indices]
+        )
+
+
+# SETUP: power samples and predictor features
+def derive_profile(values, start, runtime):
+    """Provisional 20s grid, honoring UTC sample alignment, not stretching arrays."""
+    values = np.array([np.nan if v is None else v for v in (values or [])], dtype=float)
+    first_sample_offset = np.ceil(start / 20) * 20 - start
+    expected_sample_count = max(
+        0, int(np.floor((runtime - first_sample_offset) / 20)) + 1
+    )
+    if (
+        len(values) != expected_sample_count
+        or not len(values)
+        or np.isfinite(values).mean() < 0.9
+        or (values < 0).any()
+    ):
+        return None
+    finite_samples = np.isfinite(values)
+    values = np.interp(
+        np.arange(len(values)), np.flatnonzero(finite_samples), values[finite_samples]
+    )
+    # Samples denote power at their timestamps. Extend first/last to actual
+    # execution boundaries, retaining each interior UTC offset.
+    edges = np.r_[0.0, first_sample_offset + np.arange(1, len(values)) * 20, runtime]
+    # A reading exactly at completion has zero duration, not an extra 20s
+    # interval. Drop that zero-width interval rather than rejecting the trace.
+    positive_intervals = np.diff(edges) > 0
+    return np.r_[0.0, edges[1:][positive_intervals]], values[positive_intervals].astype(
+        np.float32
+    )
+
+
+def features(request):
+    """Return the seven features used only by the missing-power predictor.
+
+    Order: log1p(nodes), log1p(cores), log1p(nonnegative GPUs), missing-GPU flag,
+    log1p(time limit in seconds), sin(arrival time), cos(arrival time).
+    This vector is NOT the D3QN observation; the environment builds that separately.
+    """
+    arrival_angle_radians = (request.submit % 86400) / 86400 * 2 * np.pi
+    return [
+        np.log1p(request.nodes),
+        np.log1p(request.cores),
+        np.log1p(max(0, request.gpus)),
+        float(request.gpus < 0),
+        np.log1p(request.walltime),
+        np.sin(arrival_angle_radians),
+        np.cos(arrival_angle_radians),
+    ]
+
+
+# MISCELLANEOUS: carbon CSV, timestamps, and input fingerprints
+def read_carbon(root):
+    """Read datetime/carbonIntensity/zone from the external IT-NO carbon file.
+
+    The historical filename contains '15m', but actual cadence is validated
+    from timestamps and can be five minutes. Never infer cadence from the name.
+    """
+    frame = pd.read_csv(Path(root) / "data/external/carbon_emissions_data_15m.csv")
+    if frame.zone.nunique() != 1 or frame.zone.iloc[0] != "IT-NO":
+        raise ValueError("expected IT-NO carbon only")
+    return Carbon(
+        pd.to_datetime(frame.datetime, utc=True).astype("int64").to_numpy() / 1e9,
+        frame.carbonIntensity.to_numpy(),
+    )
+
+
+def timestamp(value):
+    """Convert a UTC date string such as '2021-05-01' into Unix seconds."""
+    return pd.Timestamp(value, tz="UTC").timestamp()
+
+
+def input_fingerprints(root):
+    """List {path, sha256} for each input table and the carbon file.
+
+    Paths are relative to the project root. These hashes protect cache/resume
+    reproducibility; a changed source must not silently reuse old experiments.
+    """
+    root = Path(root)
+    paths = sorted((root / "data/processed").glob("*/jobs*.parquet"))
+    paths += [root / "data/external/carbon_emissions_data_15m.csv"]
+    records = []
+    for path in paths:
+        digest = hashlib.sha256()
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(8 * 1024 * 1024), b""):
+                digest.update(chunk)
+        records.append(
+            dict(path=str(path.relative_to(root)), sha256=digest.hexdigest())
+        )
+    return records

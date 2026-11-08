@@ -22,6 +22,7 @@ def main():
 
         return run()
 
+    # MISCELLANEOUS: launch a background worker and record its process ID.
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--background", action="store_true")
     parser.add_argument("--resume", action="store_true")

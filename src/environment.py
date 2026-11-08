@@ -26,62 +26,7 @@ from .rewards import (
 PROTOCOL = "paper-vc-v4"
 
 
-def validate_profile(job):
-    """Reject malformed N-interval power profiles before any reservations change."""
-    outcome = job.outcome
-    edges, watts = np.asarray(outcome.edges), np.asarray(outcome.watts)
-    if (
-        edges.ndim != 1
-        or watts.ndim != 1
-        or len(edges) != len(watts) + 1
-        or len(watts) == 0
-        or edges[0] != 0
-        or edges[-1] != outcome.runtime
-        or not (np.diff(edges) > 0).all()
-        or not np.isfinite(edges).all()
-        or not np.isfinite(watts).all()
-        or (watts < 0).any()
-    ):
-        raise ValueError(f"invalid power profile: job {job.request.job_id}")
-
-
-def gpu_demand(job, gpus_per_node=4):
-    """Valid GPU requests; explicit allocated-node proxy for missing/CPU jobs."""
-    value = job.request.gpus
-    if not np.isfinite(value):
-        raise ValueError(f"nonfinite GPU request: job {job.request.job_id}")
-    if np.isfinite(value) and value > 0:
-        if value != int(value) or value > job.request.nodes * gpus_per_node:
-            raise ValueError(f"inconsistent GPU request: job {job.request.job_id}")
-        return int(value), "requested"
-    return job.request.nodes * gpus_per_node, (
-        "missing_gpu_proxy" if value < 0 else "cpu_only_proxy"
-    )
-
-
-def virtual_topology(capacity, largest_job_nodes, count=8, seed=0, gpus_per_node=4):
-    """Partition May capacity; largest job fits, remaining nodes split evenly."""
-    if (
-        count < 2
-        or not 1 <= largest_job_nodes <= capacity
-        or capacity - largest_job_nodes < count - 1
-    ):
-        raise ValueError("insufficient capacity for requested virtual topology")
-    remaining = capacity - largest_job_nodes
-    sizes = [largest_job_nodes] + [
-        remaining // (count - 1) + (i < remaining % (count - 1))
-        for i in range(count - 1)
-    ]
-    return dict(
-        node_counts=sizes,
-        carbon_multipliers=np.random.default_rng(seed)
-        .uniform(1.0, 1.2, count)
-        .tolist(),
-        gpus_per_node=gpus_per_node,
-        seed=seed,
-    )
-
-
+# CORE: scheduling environment
 class SchedulingEnv:
     """Arrival-driven, known-length simulation with deterministic FIFO reservations.
 
@@ -108,6 +53,321 @@ class SchedulingEnv:
     is not a validated gang/MPI execution model for real M100 deployment.
     """
 
+    # CORE: apply one routing decision and return its reward
+    def step(self, action):
+        """Route one job and return (next_state, learning_reward, done, truncated, info).
+
+        done means every cohort job is reserved and its FULL tail is accounted.
+        truncated means a branch would exceed coverage; that job is not committed
+        and metrics() must reject the case.
+
+        info includes raw/centered reward components, shaping and reference cost,
+        actual carbon/QoS, service status, job/VC IDs and the NEXT action mask.
+        """
+        # 1. Check legality and complete-tail coverage BEFORE changing reservations.
+        plan = self.preview(action)
+        potential_before = self.potential()
+        decision = self.service_decision() if self.service_enabled else None
+        job = self.jobs[self.cursor]
+        request, outcome = job.request, job.outcome
+        if max(end for _, _, end in plan) > self.deadline:
+            self.truncated = True
+            return (
+                self.observation(),
+                0.0,
+                False,
+                True,
+                dict(
+                    action_mask=self.mask(),
+                    job_id=request.job_id,
+                    reason="complete execution tail lacks allowed carbon coverage",
+                ),
+            )
+        for _ in plan:
+            heapq.heappop(self.slots[action])
+        # 2. Commit the selected branch reservations and concrete node/GPU mapping.
+        for slot, _, end in plan:
+            heapq.heappush(self.slots[action], (end, slot))
+        self.routes[request.job_id] = int(action)
+        self.assignments[request.job_id] = [
+            (int(self.slot_nodes[action][slot]), slot % self.gpus_per_node, start, end)
+            for slot, start, end in plan
+        ]
+        self.starts[request.job_id] = min(start for _, start, _ in plan)
+        self.ends[request.job_id] = max(end for _, _, end in plan)
+        # Keep the identified job-power profile. Divide it equally among GPU
+        # branches when their start times differ; total execution energy stays fixed.
+        counts = {}
+        for _, start, _ in plan:
+            counts[start] = counts.get(start, 0) + 1
+        energy_kwh = emissions_kg = 0.0
+        for start, count in counts.items():
+            branch_energy_kwh, branch_emissions_kg = profile_cost(
+                outcome, self.carbon, start
+            )
+            energy_kwh += branch_energy_kwh * count / len(plan)
+            emissions_kg += (
+                branch_emissions_kg * count / len(plan) * self.factors[action]
+            )
+        self._account(energy_kwh, emissions_kg, outcome.quality)
+        # 3. Keep physical/business utility separate from all learning adjustments.
+
+        # IMPORTANT
+        qos = outcome.runtime / (self.ends[request.job_id] - request.submit)
+        paper_components = reward_components(emissions_kg, qos, "paper")
+        objective_components = reward_components(
+            emissions_kg, qos, self.reward_mode, self.carbon_scale_kg
+        )
+        reference_kg = (
+            profile_cost(outcome, self.carbon, request.submit)[1]
+            * float(np.mean(self.factors))
+            if self.reward_centering
+            else 0.0
+        )
+        centered_components = learning_components(
+            objective_components,
+            reference_kg,
+            self.carbon_scale_kg,
+            self.reward_centering,
+        )
+        (
+            self.job_energy[request.job_id],
+            self.job_emissions[request.job_id],
+            self.job_qos[request.job_id],
+        ) = (energy_kwh, emissions_kg, qos)
+        self.reward_components.append(objective_components.tolist())
+        self.paper_reward_components.append(paper_components.tolist())
+        self.learning_reward_components.append(centered_components.tolist())
+        self.reference_carbon_kg.append(reference_kg)
+        service = dict(
+            enabled=self.service_enabled,
+            fallback=False,
+            violation=False,
+            wait_seconds=self.ends[request.job_id] - request.submit - outcome.runtime,
+            allowed_wait_seconds=None,
+            excess_wait_seconds=0.0,
+        )
+        if decision is not None:
+            # Fallback is an explicit observed limitation, not a fabricated SLA pass.
+            excess = max(0.0, service["wait_seconds"] - decision["allowed_wait"])
+            if excess <= 1e-9:
+                excess = 0.0
+            service.update(
+                fallback=decision["fallback"],
+                violation=excess > 0,
+                allowed_wait_seconds=decision["allowed_wait"],
+                excess_wait_seconds=excess,
+            )
+            if excess:
+                self.service_violation_excess[request.job_id] = excess
+            if decision["fallback"]:
+                self.service_fallback_job_ids.append(request.job_id)
+            self.service_restricted_decisions += int(
+                np.count_nonzero(decision["mask"])
+                < np.count_nonzero(decision["capacity"])
+            )
+        self.action_counts[action] += 1
+        self.cursor += 1
+        self.steps += 1
+        self._decision_cache = None
+        done = self.cursor == len(self.jobs)
+        # 4. Advance to the next arrival, or drain all recorded tails on completion.
+        self.time = (
+            max(
+                [
+                    self.arrivals_end,
+                    *self.ends.values(),
+                    *[j.outcome.original_end for j in self.warm_jobs],
+                ]
+            )
+            if done
+            else self.jobs[self.cursor].request.submit
+        )
+        potential_after = 0.0 if done else self.potential()
+        # 5. The same gamma as D3QN makes shaping telescope across complete cases.
+        shaping_reward = potential_difference(
+            potential_before, potential_after, self.shaping_gamma, terminal=done
+        )
+        self.shaping_rewards.append(shaping_reward)
+        objective_reward = scalarize(
+            objective_components, self.weights, self.reward_mode
+        )
+        reward = (
+            scalarize(centered_components, self.weights, self.reward_mode)
+            + shaping_reward
+        )
+        info = dict(
+            job_id=request.job_id,
+            virtual_cluster=int(action),
+            carbon_kg=emissions_kg,
+            carbon_grams=emissions_kg * 1000,
+            qos=qos,
+            carbon_reward=float(paper_components[0]),
+            qos_reward=float(paper_components[1]),
+            reward_components=objective_components.tolist(),
+            discount_steps=1.0,
+            action_mask=self.mask(),
+            paper_reward_components=paper_components.tolist(),
+            reward_mode=self.reward_mode,
+            service=service,
+            learning_reward_components=centered_components.tolist(),
+            objective_reward=objective_reward,
+            reference_carbon_kg=reference_kg,
+            shaping_reward=shaping_reward,
+            potential_before=potential_before,
+            potential_after=potential_after,
+            gpu_demand_source=self.demand_sources[request.job_id],
+        )
+        return self.observation(), reward, done, False, info
+
+    # CORE: observation, legal routes, and GPU reservation plan
+    def observation(self):
+        """Build the policy vector, float32, without outcome power or future CI.
+
+        With J VCs, the ordered blocks are:
+        [arrival_day, GPU_demand, known_runtime_days, J idle_GPU_counts]
+        + [J maximum_branch_wait_days, last_completed_CI] for queue modes
+        + [J reservation_pressure_days] for queue_pressure mode.
+
+        Sizes are 3+J (paper), 4+2J (queue_carbon), 4+3J (queue_pressure).
+        Thus eight-VC v4 returns 28 values. Terminal/truncated vectors are zero.
+        observation_scale() gives the separate network divisors for each field.
+        """
+        if self.cursor == len(self.jobs) or self.truncated:
+            return np.zeros(len(self.observation_scale()), np.float32)
+        job = self.jobs[self.cursor]
+        idle = [sum(end <= self.time for end, _ in slots) for slots in self.slots]
+        state = [
+            (job.request.submit - self.start) / 86400,
+            self.demands[job.request.job_id],
+            job.outcome.runtime / 86400,
+            *idle,
+        ]
+        if self.observation_mode in ("queue_carbon", "queue_pressure"):
+            # Known-length reservation calendar, not future arrivals/carbon.
+            # Max branch wait is exactly the wait entering this job's QoS.
+            state += (self.service_decision()["waits"] / 86400).tolist()
+            # Historical bin values are not assumed published at bin start.
+            # Use only the last completely elapsed bin (API latency beyond a
+            # full bin is still an explicit deployment assumption).
+            state.append(self.carbon.at(self.time - self.carbon.step))
+        if self.observation_mode == "queue_pressure":
+            state += (self.reservation_pressure() / 86400).tolist()
+        return np.asarray(state, np.float32)
+
+    def mask(self):
+        """Return bool[J] for exploration/inference/direct step legality."""
+        return (
+            self.service_decision()["mask"].copy()
+            if self.service_enabled
+            else self.capacity_mask()
+        )
+
+    def preview(self, action):
+        """Return [(vc_local_slot, start_utc, end_utc), ...] without mutation.
+
+        Reserve distinct earliest-available slots; break equal-release ties by
+        slot index. Validation calls mask(), so a caller cannot bypass service
+        constraints by choosing a capacity-legal but service-illegal action.
+        """
+        if not 0 <= action < len(self.slots) or not self.mask()[action]:
+            raise ValueError("invalid/masked virtual-cluster action")
+        job = self.jobs[self.cursor]
+        chosen = heapq.nsmallest(self.demands[job.request.job_id], self.slots[action])
+        return [
+            (
+                slot,
+                max(job.request.submit, available),
+                max(job.request.submit, available) + job.outcome.runtime,
+            )
+            for available, slot in chosen
+        ]
+
+    def capacity_mask(self):
+        """Return bool[J]: can each VC fit this job at some time, ignoring service?
+
+        J is the number of VCs. Busy VCs may still fit by queuing. Terminal or
+        truncated states return all False because no further action is legal.
+        """
+        if self.cursor == len(self.jobs) or self.truncated:
+            return np.zeros(len(self.node_counts), bool)
+        return self.vc_capacities >= self.demands[self.jobs[self.cursor].request.job_id]
+
+    def service_decision(self):
+        """Return the current job's capacity/service decision, cached until step.
+
+        mask/capacity: bool[J], final legal mask and size-only mask respectively.
+        waits: float[J], maximum branch wait in seconds for capacity-legal VCs.
+        fallback: True if no capacity-legal VC meets the requested service bound.
+        allowed_wait: seconds, or None when no bound/action exists.
+
+        QoS >= q_min implies wait <= runtime × (1/q_min - 1). If no VC meets
+        the bound, retain minimum-wait ties rather than dropping the job. The
+        computation uses only reservations already made, not later arrivals.
+        """
+        capacity = self.capacity_mask()
+        waits = np.zeros(len(capacity))
+        if not capacity.any():
+            return dict(
+                mask=capacity,
+                capacity=capacity,
+                waits=waits,
+                fallback=False,
+                allowed_wait=None,
+            )
+        if self._decision_cache is not None:
+            return self._decision_cache
+        job = self.jobs[self.cursor]
+        demand = self.demands[job.request.job_id]
+        for action in np.flatnonzero(capacity):
+            available = max(
+                end for end, _ in heapq.nsmallest(demand, self.slots[action])
+            )
+            waits[action] = max(0.0, available - self.time)
+        allowed_wait = (
+            job.outcome.runtime * (1 / self.service_min_qos - 1)
+            if self.service_min_qos
+            else np.inf
+        )
+        if self.service_max_wait is not None:
+            allowed_wait = min(allowed_wait, self.service_max_wait)
+        allowed = capacity & (waits <= allowed_wait + 1e-9)
+        fallback = not allowed.any()
+        if fallback:
+            best = min(waits[capacity])
+            allowed = capacity & np.isclose(waits, best, rtol=0, atol=1e-9)
+        self._decision_cache = dict(
+            mask=allowed,
+            capacity=capacity,
+            waits=waits,
+            fallback=fallback,
+            allowed_wait=float(allowed_wait) if np.isfinite(allowed_wait) else None,
+        )
+        return self._decision_cache
+
+    # CORE: congestion feedback
+    def potential(self):
+        """Return bounded congestion potential Phi, or zero for unshaped runs."""
+        if self.reward_shaping == "none":
+            return 0.0
+        return reservation_potential(
+            self.reservation_pressure(), self.shaping_strength, self.shaping_time_scale
+        )
+
+    def reservation_pressure(self):
+        """Release horizon per GPU, including reservations of queued branches.
+
+        This is a congestion proxy, not measured utilization or remaining energy.
+        Independent branch starts can leave gaps before a reservation.
+        """
+        return np.asarray(
+            [
+                sum(max(0.0, end - self.time) for end, _ in slots) / len(slots)
+                for slots in self.slots
+            ]
+        )
+
+    # SETUP: initialise the episode and reserve already-running jobs
     def __init__(
         self,
         jobs,
@@ -313,140 +573,7 @@ class SchedulingEnv:
         self.truncated = False
         return self.observation()
 
-    def _account(self, energy, kg, quality):
-        """Accumulate kWh/kg; legacy measured_kg means trace-provisional, not verified."""
-        self.total_energy += energy
-        self.total_kg += kg
-        if quality == "estimated":
-            self.estimated_kg += kg
-        else:
-            self.measured_kg += kg
-
-    def capacity_mask(self):
-        """Return bool[J]: can each VC fit this job at some time, ignoring service?
-
-        J is the number of VCs. Busy VCs may still fit by queuing. Terminal or
-        truncated states return all False because no further action is legal.
-        """
-        if self.cursor == len(self.jobs) or self.truncated:
-            return np.zeros(len(self.node_counts), bool)
-        return self.vc_capacities >= self.demands[self.jobs[self.cursor].request.job_id]
-
-    def service_decision(self):
-        """Return the current job's capacity/service decision, cached until step.
-
-        mask/capacity: bool[J], final legal mask and size-only mask respectively.
-        waits: float[J], maximum branch wait in seconds for capacity-legal VCs.
-        fallback: True if no capacity-legal VC meets the requested service bound.
-        allowed_wait: seconds, or None when no bound/action exists.
-
-        QoS >= q_min implies wait <= runtime × (1/q_min - 1). If no VC meets
-        the bound, retain minimum-wait ties rather than dropping the job. The
-        computation uses only reservations already made, not later arrivals.
-        """
-        capacity = self.capacity_mask()
-        waits = np.zeros(len(capacity))
-        if not capacity.any():
-            return dict(
-                mask=capacity,
-                capacity=capacity,
-                waits=waits,
-                fallback=False,
-                allowed_wait=None,
-            )
-        if self._decision_cache is not None:
-            return self._decision_cache
-        job = self.jobs[self.cursor]
-        demand = self.demands[job.request.job_id]
-        for action in np.flatnonzero(capacity):
-            available = max(
-                end for end, _ in heapq.nsmallest(demand, self.slots[action])
-            )
-            waits[action] = max(0.0, available - self.time)
-        allowed_wait = (
-            job.outcome.runtime * (1 / self.service_min_qos - 1)
-            if self.service_min_qos
-            else np.inf
-        )
-        if self.service_max_wait is not None:
-            allowed_wait = min(allowed_wait, self.service_max_wait)
-        allowed = capacity & (waits <= allowed_wait + 1e-9)
-        fallback = not allowed.any()
-        if fallback:
-            best = min(waits[capacity])
-            allowed = capacity & np.isclose(waits, best, rtol=0, atol=1e-9)
-        self._decision_cache = dict(
-            mask=allowed,
-            capacity=capacity,
-            waits=waits,
-            fallback=fallback,
-            allowed_wait=float(allowed_wait) if np.isfinite(allowed_wait) else None,
-        )
-        return self._decision_cache
-
-    def mask(self):
-        """Return bool[J] for exploration/inference/direct step legality."""
-        return (
-            self.service_decision()["mask"].copy()
-            if self.service_enabled
-            else self.capacity_mask()
-        )
-
-    def reservation_pressure(self):
-        """Release horizon per GPU, including reservations of queued branches.
-
-        This is a congestion proxy, not measured utilization or remaining energy.
-        Independent branch starts can leave gaps before a reservation.
-        """
-        return np.asarray(
-            [
-                sum(max(0.0, end - self.time) for end, _ in slots) / len(slots)
-                for slots in self.slots
-            ]
-        )
-
-    def potential(self):
-        """Return bounded congestion potential Phi, or zero for unshaped runs."""
-        if self.reward_shaping == "none":
-            return 0.0
-        return reservation_potential(
-            self.reservation_pressure(), self.shaping_strength, self.shaping_time_scale
-        )
-
-    def observation(self):
-        """Build the policy vector, float32, without outcome power or future CI.
-
-        With J VCs, the ordered blocks are:
-        [arrival_day, GPU_demand, known_runtime_days, J idle_GPU_counts]
-        + [J maximum_branch_wait_days, last_completed_CI] for queue modes
-        + [J reservation_pressure_days] for queue_pressure mode.
-
-        Sizes are 3+J (paper), 4+2J (queue_carbon), 4+3J (queue_pressure).
-        Thus eight-VC v4 returns 28 values. Terminal/truncated vectors are zero.
-        observation_scale() gives the separate network divisors for each field.
-        """
-        if self.cursor == len(self.jobs) or self.truncated:
-            return np.zeros(len(self.observation_scale()), np.float32)
-        job = self.jobs[self.cursor]
-        idle = [sum(end <= self.time for end, _ in slots) for slots in self.slots]
-        state = [
-            (job.request.submit - self.start) / 86400,
-            self.demands[job.request.job_id],
-            job.outcome.runtime / 86400,
-            *idle,
-        ]
-        if self.observation_mode in ("queue_carbon", "queue_pressure"):
-            # Known-length reservation calendar, not future arrivals/carbon.
-            # Max branch wait is exactly the wait entering this job's QoS.
-            state += (self.service_decision()["waits"] / 86400).tolist()
-            # Historical bin values are not assumed published at bin start.
-            # Use only the last completely elapsed bin (API latency beyond a
-            # full bin is still an explicit deployment assumption).
-            state.append(self.carbon.at(self.time - self.carbon.step))
-        if self.observation_mode == "queue_pressure":
-            state += (self.reservation_pressure() / 86400).tolist()
-        return np.asarray(state, np.float32)
-
+    # MISCELLANEOUS: feature scaling and accounting totals
     def observation_scale(self):
         """Static resource/unit scales; no data fitting or June statistics."""
         # Durations/waits arrive in days; express them in hours for the network.
@@ -462,192 +589,16 @@ class SchedulingEnv:
             scale += [1 / 24.0] * len(self.node_counts)
         return tuple(float(value) for value in scale)
 
-    def preview(self, action):
-        """Return [(vc_local_slot, start_utc, end_utc), ...] without mutation.
+    def _account(self, energy, kg, quality):
+        """Accumulate kWh/kg; legacy measured_kg means trace-provisional, not verified."""
+        self.total_energy += energy
+        self.total_kg += kg
+        if quality == "estimated":
+            self.estimated_kg += kg
+        else:
+            self.measured_kg += kg
 
-        Reserve distinct earliest-available slots; break equal-release ties by
-        slot index. Validation calls mask(), so a caller cannot bypass service
-        constraints by choosing a capacity-legal but service-illegal action.
-        """
-        if not 0 <= action < len(self.slots) or not self.mask()[action]:
-            raise ValueError("invalid/masked virtual-cluster action")
-        job = self.jobs[self.cursor]
-        chosen = heapq.nsmallest(self.demands[job.request.job_id], self.slots[action])
-        return [
-            (
-                slot,
-                max(job.request.submit, available),
-                max(job.request.submit, available) + job.outcome.runtime,
-            )
-            for available, slot in chosen
-        ]
-
-    def step(self, action):
-        """Route one job and return (next_state, learning_reward, done, truncated, info).
-
-        done means every cohort job is reserved and its FULL tail is accounted.
-        truncated means a branch would exceed coverage; that job is not committed
-        and metrics() must reject the case.
-
-        info includes raw/centered reward components, shaping and reference cost,
-        actual carbon/QoS, service status, job/VC IDs and the NEXT action mask.
-        """
-        # 1. Check legality and complete-tail coverage BEFORE changing reservations.
-        plan = self.preview(action)
-        potential_before = self.potential()
-        decision = self.service_decision() if self.service_enabled else None
-        job = self.jobs[self.cursor]
-        request, outcome = job.request, job.outcome
-        if max(end for _, _, end in plan) > self.deadline:
-            self.truncated = True
-            return (
-                self.observation(),
-                0.0,
-                False,
-                True,
-                dict(
-                    action_mask=self.mask(),
-                    job_id=request.job_id,
-                    reason="complete execution tail lacks allowed carbon coverage",
-                ),
-            )
-        for _ in plan:
-            heapq.heappop(self.slots[action])
-        # 2. Commit the selected branch reservations and concrete node/GPU mapping.
-        for slot, _, end in plan:
-            heapq.heappush(self.slots[action], (end, slot))
-        self.routes[request.job_id] = int(action)
-        self.assignments[request.job_id] = [
-            (int(self.slot_nodes[action][slot]), slot % self.gpus_per_node, start, end)
-            for slot, start, end in plan
-        ]
-        self.starts[request.job_id] = min(start for _, start, _ in plan)
-        self.ends[request.job_id] = max(end for _, _, end in plan)
-        # Keep the identified job-power profile. Divide it equally among GPU
-        # branches when their start times differ; total execution energy stays fixed.
-        counts = {}
-        for _, start, _ in plan:
-            counts[start] = counts.get(start, 0) + 1
-        energy_kwh = emissions_kg = 0.0
-        for start, count in counts.items():
-            branch_energy_kwh, branch_emissions_kg = profile_cost(
-                outcome, self.carbon, start
-            )
-            energy_kwh += branch_energy_kwh * count / len(plan)
-            emissions_kg += (
-                branch_emissions_kg * count / len(plan) * self.factors[action]
-            )
-        self._account(energy_kwh, emissions_kg, outcome.quality)
-        # 3. Keep physical/business utility separate from all learning adjustments.
-
-        # IMPORTANT
-        qos = outcome.runtime / (self.ends[request.job_id] - request.submit)
-        paper_components = reward_components(emissions_kg, qos, "paper")
-        objective_components = reward_components(
-            emissions_kg, qos, self.reward_mode, self.carbon_scale_kg
-        )
-        reference_kg = (
-            profile_cost(outcome, self.carbon, request.submit)[1]
-            * float(np.mean(self.factors))
-            if self.reward_centering
-            else 0.0
-        )
-        centered_components = learning_components(
-            objective_components,
-            reference_kg,
-            self.carbon_scale_kg,
-            self.reward_centering,
-        )
-        (
-            self.job_energy[request.job_id],
-            self.job_emissions[request.job_id],
-            self.job_qos[request.job_id],
-        ) = (energy_kwh, emissions_kg, qos)
-        self.reward_components.append(objective_components.tolist())
-        self.paper_reward_components.append(paper_components.tolist())
-        self.learning_reward_components.append(centered_components.tolist())
-        self.reference_carbon_kg.append(reference_kg)
-        service = dict(
-            enabled=self.service_enabled,
-            fallback=False,
-            violation=False,
-            wait_seconds=self.ends[request.job_id] - request.submit - outcome.runtime,
-            allowed_wait_seconds=None,
-            excess_wait_seconds=0.0,
-        )
-        if decision is not None:
-            # Fallback is an explicit observed limitation, not a fabricated SLA pass.
-            excess = max(0.0, service["wait_seconds"] - decision["allowed_wait"])
-            if excess <= 1e-9:
-                excess = 0.0
-            service.update(
-                fallback=decision["fallback"],
-                violation=excess > 0,
-                allowed_wait_seconds=decision["allowed_wait"],
-                excess_wait_seconds=excess,
-            )
-            if excess:
-                self.service_violation_excess[request.job_id] = excess
-            if decision["fallback"]:
-                self.service_fallback_job_ids.append(request.job_id)
-            self.service_restricted_decisions += int(
-                np.count_nonzero(decision["mask"])
-                < np.count_nonzero(decision["capacity"])
-            )
-        self.action_counts[action] += 1
-        self.cursor += 1
-        self.steps += 1
-        self._decision_cache = None
-        done = self.cursor == len(self.jobs)
-        # 4. Advance to the next arrival, or drain all recorded tails on completion.
-        self.time = (
-            max(
-                [
-                    self.arrivals_end,
-                    *self.ends.values(),
-                    *[j.outcome.original_end for j in self.warm_jobs],
-                ]
-            )
-            if done
-            else self.jobs[self.cursor].request.submit
-        )
-        potential_after = 0.0 if done else self.potential()
-        # 5. The same gamma as D3QN makes shaping telescope across complete cases.
-        shaping_reward = potential_difference(
-            potential_before, potential_after, self.shaping_gamma, terminal=done
-        )
-        self.shaping_rewards.append(shaping_reward)
-        objective_reward = scalarize(
-            objective_components, self.weights, self.reward_mode
-        )
-        reward = (
-            scalarize(centered_components, self.weights, self.reward_mode)
-            + shaping_reward
-        )
-        info = dict(
-            job_id=request.job_id,
-            virtual_cluster=int(action),
-            carbon_kg=emissions_kg,
-            carbon_grams=emissions_kg * 1000,
-            qos=qos,
-            carbon_reward=float(paper_components[0]),
-            qos_reward=float(paper_components[1]),
-            reward_components=objective_components.tolist(),
-            discount_steps=1.0,
-            action_mask=self.mask(),
-            paper_reward_components=paper_components.tolist(),
-            reward_mode=self.reward_mode,
-            service=service,
-            learning_reward_components=centered_components.tolist(),
-            objective_reward=objective_reward,
-            reference_carbon_kg=reference_kg,
-            shaping_reward=shaping_reward,
-            potential_before=potential_before,
-            potential_after=potential_after,
-            gpu_demand_source=self.demand_sources[request.job_id],
-        )
-        return self.observation(), reward, done, False, info
-
+    # MISCELLANEOUS: checkpoint and resume
     def state_dict(self):
         """Return {protocol, job_ids, topology, state} for exact mid-case resume.
 
@@ -707,6 +658,7 @@ class SchedulingEnv:
         self.__dict__.update(copy.deepcopy(snapshot["state"]))
         self._decision_cache = None
 
+    # MISCELLANEOUS: episode verification and reporting
     def verify_assignments(self):
         """Independent resource sweep: no two branches overlap a GPU."""
         intervals = {}
@@ -861,3 +813,60 @@ class SchedulingEnv:
                 np.mean(np.prod(paper_components**self.weights, axis=1))
             ),
         )
+
+
+# MISCELLANEOUS: topology, GPU demand, and power profile checks
+def virtual_topology(capacity, largest_job_nodes, count=8, seed=0, gpus_per_node=4):
+    """Partition May capacity; largest job fits, remaining nodes split evenly."""
+    if (
+        count < 2
+        or not 1 <= largest_job_nodes <= capacity
+        or capacity - largest_job_nodes < count - 1
+    ):
+        raise ValueError("insufficient capacity for requested virtual topology")
+    remaining = capacity - largest_job_nodes
+    sizes = [largest_job_nodes] + [
+        remaining // (count - 1) + (i < remaining % (count - 1))
+        for i in range(count - 1)
+    ]
+    return dict(
+        node_counts=sizes,
+        carbon_multipliers=np.random.default_rng(seed)
+        .uniform(1.0, 1.2, count)
+        .tolist(),
+        gpus_per_node=gpus_per_node,
+        seed=seed,
+    )
+
+
+def gpu_demand(job, gpus_per_node=4):
+    """Valid GPU requests; explicit allocated-node proxy for missing/CPU jobs."""
+    value = job.request.gpus
+    if not np.isfinite(value):
+        raise ValueError(f"nonfinite GPU request: job {job.request.job_id}")
+    if np.isfinite(value) and value > 0:
+        if value != int(value) or value > job.request.nodes * gpus_per_node:
+            raise ValueError(f"inconsistent GPU request: job {job.request.job_id}")
+        return int(value), "requested"
+    return job.request.nodes * gpus_per_node, (
+        "missing_gpu_proxy" if value < 0 else "cpu_only_proxy"
+    )
+
+
+def validate_profile(job):
+    """Reject malformed N-interval power profiles before any reservations change."""
+    outcome = job.outcome
+    edges, watts = np.asarray(outcome.edges), np.asarray(outcome.watts)
+    if (
+        edges.ndim != 1
+        or watts.ndim != 1
+        or len(edges) != len(watts) + 1
+        or len(watts) == 0
+        or edges[0] != 0
+        or edges[-1] != outcome.runtime
+        or not (np.diff(edges) > 0).all()
+        or not np.isfinite(edges).all()
+        or not np.isfinite(watts).all()
+        or (watts < 0).any()
+    ):
+        raise ValueError(f"invalid power profile: job {job.request.job_id}")

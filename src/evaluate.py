@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 
 
+# CORE: choose routes and run a policy on one workload.
 def combined_q(agents, weights, state, mask, diagnostics=None):
     """Return float[J] ensemble scores; illegal VCs receive negative infinity.
 
@@ -116,6 +117,7 @@ def rollout(env, policy):
             return env.metrics()
 
 
+# MISCELLANEOUS: benchmark comparisons, weight sweep, and report.
 def pareto(rows):
     """Keep nondominated rows: lower cohort kg AND higher mean QoS are better.
 

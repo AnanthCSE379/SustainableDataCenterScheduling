@@ -29,61 +29,7 @@ BRANCH_DTYPE = np.dtype(
 )
 
 
-def json_default(value):
-    """Encode NumPy scalars/arrays without accepting nonfinite JSON numbers."""
-    if isinstance(value, np.ndarray):
-        return value.tolist()
-    if isinstance(value, np.generic):
-        return value.item()
-    raise TypeError(f"Unsupported trace value: {type(value).__name__}")
-
-
-def pack(value):
-    """Losslessly compress finite JSON; no pickle or executable serialization."""
-    raw = json.dumps(
-        value, default=json_default, allow_nan=False, separators=(",", ":")
-    )
-    return zlib.compress(raw.encode(), level=1)
-
-
-def unpack(value):
-    """Read our JSON contract; reject corrupt or excessively large records."""
-    try:
-        decoder = zlib.decompressobj()
-        raw = decoder.decompress(value, 16 * 1024 * 1024)
-        if decoder.unconsumed_tail or not decoder.eof:
-            raise ValueError("Oversized or incomplete compressed record")
-
-        def reject_constant(value):
-            raise ValueError(f"Nonfinite JSON number: {value}")
-
-        return json.loads(raw, parse_constant=reject_constant)
-    except (ValueError, TypeError, zlib.error) as exc:
-        raise ValueError(f"Invalid inspection record: {exc}") from exc
-
-
-def pack_branches(assignments):
-    """Encode (logical node, node-local GPU, start, end), 24 raw bytes/branch."""
-    values = np.array([tuple(row) for row in assignments], dtype=BRANCH_DTYPE)
-    return zlib.compress(values.tobytes(), level=1)
-
-
-def unpack_branches(value):
-    """Decode a reservation delta into an owned structured array."""
-    try:
-        raw = zlib.decompress(value)
-        if len(raw) % BRANCH_DTYPE.itemsize:
-            raise ValueError("Invalid branch array length")
-        return np.frombuffer(raw, dtype=BRANCH_DTYPE).copy()
-    except (ValueError, zlib.error) as exc:
-        raise ValueError(f"Invalid reservation delta: {exc}") from exc
-
-
-def episode_id(phase, seed, number):
-    """A repeated workload day is still a distinct numbered episode."""
-    return f"{phase}:{seed}:{number}"
-
-
+# CORE: capture and record scheduling decisions
 def decision_snapshot(env, state=None, mask=None):
     """Capture only the current decision, before step() advances the clock.
 
@@ -367,31 +313,7 @@ class TraceRecorder:
         self.flush()
 
 
-@contextmanager
-def read_database(path):
-    """Open an existing local database read-only; no schema migration or creation."""
-    path = Path(path).resolve()
-    if not path.is_file():
-        raise ValueError("This run has no action trace")
-    connection = None
-    try:
-        connection = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2)
-        connection.execute("PRAGMA query_only=ON")
-        version = connection.execute("PRAGMA user_version").fetchone()[0]
-        if version != SCHEMA_VERSION:
-            raise ValueError(
-                f"Unsupported inspection schema {version}; expected {SCHEMA_VERSION}"
-            )
-        # One transaction makes headers/rows consistent during live batch commits.
-        connection.execute("BEGIN")
-        yield connection
-    except sqlite3.Error as exc:
-        raise ValueError(f"Cannot read inspection database: {exc}") from exc
-    finally:
-        if connection is not None:
-            connection.close()
-
-
+# CORE: load an episode and reconstruct its queues
 def read_overview(path):
     """Read episode totals without deserializing all action records or models."""
     with read_database(path) as connection:
@@ -585,6 +507,7 @@ def reconstruct(episode, step, clock="after_action"):
     )
 
 
+# MISCELLANEOUS: charts and saved-run discovery
 def action_counts(episode, step=None):
     """Exact route histogram; an empty prefix is zeros, not the full episode."""
     count = len(episode["initial"]["topology"]["node_counts"])
@@ -592,15 +515,34 @@ def action_counts(episode, step=None):
     return np.bincount([row["action"] for row in rows], minlength=count)
 
 
-def read_status(folder):
-    """Status is informational, not proof that a PID is live or stopped."""
-    path = Path(folder) / "status.json"
-    if not path.exists():
-        return {}
-    try:
-        return json.loads(path.read_text())
-    except (OSError, ValueError) as exc:
-        return {"status": "unreadable", "error": str(exc)}
+def reward_curves(episodes, field="agent_reward_sums"):
+    """Exact completed-episode totals/means/cumulative sums, partitioned by seed/phase."""
+    cumulative = {}
+    rows = []
+    for episode in sorted(
+        episodes, key=lambda item: (item["phase"], item["seed"], item["number"])
+    ):
+        if episode["status"] != "complete":
+            continue
+        values = episode["summary"].get(field)
+        jobs = episode["summary"].get("jobs")
+        if values is None or not jobs:
+            continue
+        for index, total in enumerate(values):
+            group = (episode["phase"], episode["seed"], index)
+            cumulative[group] = cumulative.get(group, 0.0) + total
+            rows.append(
+                dict(
+                    episode=episode["number"],
+                    day=episode["day"],
+                    agent=AGENT_NAMES[index],
+                    total=total,
+                    mean=total / jobs,
+                    cumulative=cumulative[group],
+                    jobs=jobs,
+                )
+            )
+    return rows
 
 
 def discover_runs(root):
@@ -621,6 +563,17 @@ def discover_runs(root):
         ],
         key=lambda folder: (not (folder / DATABASE).exists(), folder.name),
     )
+
+
+def read_status(folder):
+    """Status is informational, not proof that a PID is live or stopped."""
+    path = Path(folder) / "status.json"
+    if not path.exists():
+        return {}
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError) as exc:
+        return {"status": "unreadable", "error": str(exc)}
 
 
 def legacy_episodes(folder):
@@ -663,36 +616,88 @@ def trace_size(folder):
     )
 
 
-def reward_curves(episodes, field="agent_reward_sums"):
-    """Exact completed-episode totals/means/cumulative sums, partitioned by seed/phase."""
-    cumulative = {}
-    rows = []
-    for episode in sorted(
-        episodes, key=lambda item: (item["phase"], item["seed"], item["number"])
-    ):
-        if episode["status"] != "complete":
-            continue
-        values = episode["summary"].get(field)
-        jobs = episode["summary"].get("jobs")
-        if values is None or not jobs:
-            continue
-        for index, total in enumerate(values):
-            group = (episode["phase"], episode["seed"], index)
-            cumulative[group] = cumulative.get(group, 0.0) + total
-            rows.append(
-                dict(
-                    episode=episode["number"],
-                    day=episode["day"],
-                    agent=AGENT_NAMES[index],
-                    total=total,
-                    mean=total / jobs,
-                    cumulative=cumulative[group],
-                    jobs=jobs,
-                )
+# MISCELLANEOUS: SQLite access and trace encoding
+@contextmanager
+def read_database(path):
+    """Open an existing local database read-only; no schema migration or creation."""
+    path = Path(path).resolve()
+    if not path.is_file():
+        raise ValueError("This run has no action trace")
+    connection = None
+    try:
+        connection = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2)
+        connection.execute("PRAGMA query_only=ON")
+        version = connection.execute("PRAGMA user_version").fetchone()[0]
+        if version != SCHEMA_VERSION:
+            raise ValueError(
+                f"Unsupported inspection schema {version}; expected {SCHEMA_VERSION}"
             )
-    return rows
+        # One transaction makes headers/rows consistent during live batch commits.
+        connection.execute("BEGIN")
+        yield connection
+    except sqlite3.Error as exc:
+        raise ValueError(f"Cannot read inspection database: {exc}") from exc
+    finally:
+        if connection is not None:
+            connection.close()
 
 
+def episode_id(phase, seed, number):
+    """A repeated workload day is still a distinct numbered episode."""
+    return f"{phase}:{seed}:{number}"
+
+
+def pack(value):
+    """Losslessly compress finite JSON; no pickle or executable serialization."""
+    raw = json.dumps(
+        value, default=json_default, allow_nan=False, separators=(",", ":")
+    )
+    return zlib.compress(raw.encode(), level=1)
+
+
+def unpack(value):
+    """Read our JSON contract; reject corrupt or excessively large records."""
+    try:
+        decoder = zlib.decompressobj()
+        raw = decoder.decompress(value, 16 * 1024 * 1024)
+        if decoder.unconsumed_tail or not decoder.eof:
+            raise ValueError("Oversized or incomplete compressed record")
+
+        def reject_constant(value):
+            raise ValueError(f"Nonfinite JSON number: {value}")
+
+        return json.loads(raw, parse_constant=reject_constant)
+    except (ValueError, TypeError, zlib.error) as exc:
+        raise ValueError(f"Invalid inspection record: {exc}") from exc
+
+
+def pack_branches(assignments):
+    """Encode (logical node, node-local GPU, start, end), 24 raw bytes/branch."""
+    values = np.array([tuple(row) for row in assignments], dtype=BRANCH_DTYPE)
+    return zlib.compress(values.tobytes(), level=1)
+
+
+def unpack_branches(value):
+    """Decode a reservation delta into an owned structured array."""
+    try:
+        raw = zlib.decompress(value)
+        if len(raw) % BRANCH_DTYPE.itemsize:
+            raise ValueError("Invalid branch array length")
+        return np.frombuffer(raw, dtype=BRANCH_DTYPE).copy()
+    except (ValueError, zlib.error) as exc:
+        raise ValueError(f"Invalid reservation delta: {exc}") from exc
+
+
+def json_default(value):
+    """Encode NumPy scalars/arrays without accepting nonfinite JSON numbers."""
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    if isinstance(value, np.generic):
+        return value.item()
+    raise TypeError(f"Unsupported trace value: {type(value).__name__}")
+
+
+# MISCELLANEOUS: standalone May diagnostic
 def record_diagnostic(root, run_id="dashboard-may-demo"):
     """Record one complete earliest-finish May day, plus paired timing evidence.
 

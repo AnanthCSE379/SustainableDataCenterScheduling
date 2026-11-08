@@ -21,6 +21,11 @@ and the Streamlit design as of its October 29 snapshot. The inspector is now
 implemented; use the current instructions below and in the code guide for it.
 PDF rebuilding instructions are included in the guide; no AI service is required.
 
+When reading the source, start with the `# CORE:` sections. Follow `step()` in
+`src/environment.py`, the shared action loop in `src/train.py`, and `learn()`
+in `src/model.py`. The `# SETUP:` sections build the inputs. You can skip
+`# MISCELLANEOUS:` sections on a first pass through the algorithm.
+
 ## Only the essentials
 
 ```text

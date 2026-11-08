@@ -39,55 +39,77 @@ COLORS = {
 }
 
 
-def utc(value):
-    """Format every simulated clock explicitly as UTC, not the browser timezone."""
-    return datetime.fromtimestamp(value, timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-
-
-def chart(figure, key):
-    figure.update_layout(margin=dict(l=15, r=15, t=35, b=15), legend_title_text="")
-    st.plotly_chart(figure, width="stretch", key=key)
-
-
-def paged_table(frame, key, page_size=40):
-    """Explicit pagination: every row is reachable without dumping huge queues."""
-    if frame.empty:
-        st.caption("No matching rows at this clock.")
-        return frame
-    pages = math.ceil(len(frame) / page_size)
-    if pages > 1:
-        if key in st.session_state and st.session_state[key] > pages:
-            st.session_state[key] = pages
-        page = st.number_input(
-            "Table page", min_value=1, max_value=pages, value=1, key=key
+# CORE: page layout and run selection
+def main():
+    st.set_page_config(page_title="Scheduling inspector", page_icon="🔎", layout="wide")
+    st.title("Scheduling inspector")
+    st.caption("Read-only · arrival-driven VC routing · all displayed clocks are UTC")
+    st.warning(
+        "Power and emissions are provisional. Shaped reward is not carbon savings. This page cannot start or control training."
+    )
+    folders = discover_runs(ROOT)
+    if not folders:
+        st.info(
+            "No saved runs yet. Run `make inspect-demo` in a terminal to record one May heuristic episode without RL learning."
         )
-    else:
-        page = 1
-    start = (int(page) - 1) * page_size
-    shown = frame.iloc[start : start + page_size]
-    st.caption(
-        f"Rows {start + 1}-{start + len(shown)} of {len(frame)}. Page {page}/{pages}."
+        return
+    folder = st.sidebar.selectbox("Run", folders, format_func=lambda path: path.name)
+    st.sidebar.button("Refresh catalog", on_click=lambda: None)
+    st.sidebar.caption(
+        "No checkpoints or source datasets are loaded by this interface."
     )
-    st.dataframe(shown, hide_index=True, width="stretch")
-    return shown
+    st.sidebar.markdown("[Jump to episode playback](#episode-playback)")
+    try:
+        if not (folder / DATABASE).exists():
+            legacy_view(folder)
+            return
+        metadata, episodes = read_overview(folder / DATABASE)
+        if metadata["kind"] == "heuristic diagnostic":
+            st.info(
+                "Heuristic diagnostic — not trained-policy performance. No RL learning occurred."
+            )
+        if not episodes:
+            st.info(
+                "The trace database exists but its first episode batch has not committed yet."
+            )
+            return
+        phase = st.sidebar.selectbox(
+            "Phase", list(dict.fromkeys(row["phase"] for row in episodes))
+        )
+        seed = st.sidebar.selectbox(
+            "Seed", sorted({row["seed"] for row in episodes if row["phase"] == phase})
+        )
+        chosen = [
+            row for row in episodes if row["phase"] == phase and row["seed"] == seed
+        ]
+        labels = {
+            row[
+                "id"
+            ]: f"{row['number']} · {row['day']} · {row['status']} · {row['steps']} actions"
+            for row in chosen
+        }
+        identity = st.sidebar.selectbox(
+            "Episode",
+            list(labels),
+            format_func=labels.get,
+            key=f"episode:{folder}:{phase}:{seed}",
+        )
+        with st.expander("Run identity / frozen settings"):
+            st.json(metadata)
+        report = folder / "diagnostic_report.json"
+        if report.exists():
+            with st.expander("Measured diagnostic overhead and storage projection"):
+                st.json(json.loads(report.read_text()))
+        st.header("Training / episode overview")
+        overview(folder, phase, seed)
+        st.divider()
+        st.header("Episode playback")
+        player(folder, identity, metadata)
+    except (ValueError, KeyError, TypeError, OSError) as exc:
+        st.error(f"Cannot read this run: {exc}")
 
 
-@st.cache_data(max_entries=4, show_spinner=False)
-def cached_episode(path, identity, revision):
-    """Bounded episode cache; file/WAL identity invalidates it on live writes/recovery."""
-    return read_episode(path, identity)
-
-
-def revision(folder):
-    return tuple(
-        (path.name, path.stat().st_size, path.stat().st_mtime_ns)
-        # Shared-memory lock bookkeeping can change during read-only access;
-        # only the database/WAL signal a change in committed episode content.
-        for path in (folder / DATABASE, folder / (DATABASE + "-wal"))
-        if path.is_file()
-    )
-
-
+# CORE: training overview and episode playback
 @st.fragment(run_every=5)
 def overview(folder, phase, seed):
     """Refresh the lightweight overview, not the selected episode/action widgets."""
@@ -185,156 +207,6 @@ def overview(folder, phase, seed):
         st.info(
             "These are three preference-weighted rewards for ONE heuristic schedule, not three trained agents or learning curves."
         )
-
-
-def sync_position(source, number_key, slider_key):
-    """Widget callbacks run before rendering; keep direct entry/slider in sync."""
-    value = int(st.session_state[source])
-    st.session_state[number_key] = value
-    st.session_state[slider_key] = value
-
-
-def move_position(delta, maximum, number_key, slider_key):
-    value = max(0, min(maximum, int(st.session_state[number_key]) + delta))
-    st.session_state[number_key] = value
-    st.session_state[slider_key] = value
-
-
-def episode_rewards(episode, position, key):
-    """Show actual stored float32 replay rewards and separate unshaped utility."""
-    actions = episode["actions"]
-    if not actions:
-        return
-    field = st.radio(
-        "Episode reward curve",
-        ["Learning feedback", "Unshaped business utility"],
-        horizontal=True,
-        key=key + ":reward-type",
-    )
-    reward_field = (
-        "agent_rewards" if field == "Learning feedback" else "agent_objective_rewards"
-    )
-    values = np.asarray([row[reward_field] for row in actions], dtype=float)
-    cumulative = np.vstack([np.zeros(3), np.cumsum(values, axis=0)])
-    # Full curve provides context; the vertical marker and metrics show the selected prefix.
-    frame = pd.DataFrame(cumulative, columns=AGENT_NAMES)
-    frame["Action"] = np.arange(len(frame))
-    figure = px.line(
-        frame.melt("Action", var_name="Agent", value_name="Reward"),
-        x="Action",
-        y="Reward",
-        color="Agent",
-        color_discrete_map=COLORS,
-    )
-    figure.add_vline(x=position, line_dash="dash", line_color="#718096")
-    chart(figure, key + ":reward-curve")
-    for index, column in enumerate(st.columns(3)):
-        column.metric(
-            AGENT_NAMES[index] + " prefix reward", f"{cumulative[position, index]:.6f}"
-        )
-    st.caption(
-        "The curve includes the recorded full episode for context. Queue playback uses only the selected prefix. Terminal shaping is not a carbon saving."
-    )
-
-
-def queues(view, episode, key):
-    st.subheader("All virtual clusters")
-    columns = st.columns(4)
-    for row in view["clusters"]:
-        with columns[row["vc"] % 4]:
-            with st.container(border=True):
-                marker = " · selected" if row["selected"] else ""
-                st.markdown(f"**VC {row['vc']}{marker}**")
-                st.write(f"{row['nodes']} nodes · {row['capacity']} GPU slots")
-                factor = episode["initial"]["topology"]["carbon_multipliers"][row["vc"]]
-                st.caption(f"Synthetic carbon multiplier: {factor:.4f}")
-                st.write(f"Running: **{row['running']}** · Idle now: **{row['idle']}**")
-                st.write(
-                    f"Waiting jobs: {row['waiting_jobs']} · Partial: {row['partial_jobs']}"
-                )
-                st.caption(
-                    f"Release-heap available: {row['available']} · Pressure: {row['pressure_seconds']/60:.2f} min"
-                )
-    st.caption(
-        "VC IDs are zero-based. Idle now counts no currently executing branch; a reserved future gap can be idle but unavailable under the simulator's release heap. Warm occupancy is conservative whole-node reservation."
-    )
-    vc = st.selectbox(
-        "Queue / timeline VC",
-        ["All"] + list(range(len(view["clusters"]))),
-        format_func=lambda value: value if value == "All" else f"VC {value}",
-        key=key + ":vc",
-    )
-    include_complete = st.checkbox(
-        "Include completed jobs", key=key + ":include-completed"
-    )
-    jobs = [
-        row
-        for row in view["jobs"]
-        if (vc == "All" or row["vc"] == vc)
-        and (include_complete or row["state"] != "completed")
-    ]
-    st.subheader("Arrival-ordered queue details")
-    table = pd.DataFrame(jobs)
-    if not table.empty:
-        table = table.sort_values(["vc", "step"])
-        for name in ("submit", "first_start", "last_start", "end"):
-            table[name] = table[name].map(utc)
-    shown = paged_table(table, key + ":queue-page")
-    if view["warm"]:
-        with st.expander("Initial warm reservations still active"):
-            warm = pd.DataFrame(view["warm"])
-            for name in ("start", "end"):
-                warm[name] = warm[name].map(utc)
-            paged_table(warm, key + ":warm-page")
-    if not jobs:
-        return
-    with st.expander("Reservation timeline for this queue page", expanded=False):
-        st.caption(
-            "Only jobs on the selected table page are drawn. Branches with identical start/end are grouped and labeled by count; exact node/GPU assignments are available below."
-        )
-        drawn_ids = set(shown["job_id"].tolist())
-        bars = []
-        for record in episode["actions"][: len(view["jobs"])]:
-            if record["job_id"] not in drawn_ids:
-                continue
-            groups = {}
-            for branch in record["branches"]:
-                pair = (float(branch["start"]), float(branch["end"]))
-                groups[pair] = groups.get(pair, 0) + 1
-            for (start, end), count in groups.items():
-                bars.append(
-                    dict(
-                        Job=f"VC {record['action']} · Job {record['job_id']}",
-                        Start=pd.to_datetime(start, unit="s", utc=True),
-                        End=pd.to_datetime(end, unit="s", utc=True),
-                        Branches=count,
-                        Seconds=end - start,
-                    )
-                )
-        if bars:
-            figure = px.timeline(
-                pd.DataFrame(bars),
-                x_start="Start",
-                x_end="End",
-                y="Job",
-                color="Branches",
-                hover_data=["Seconds"],
-            )
-            figure.update_yaxes(autorange="reversed")
-            figure.add_vline(x=view["time"] * 1000, line_dash="dash")
-            figure.update_layout(height=max(300, min(1000, len(drawn_ids) * 28)))
-            chart(figure, key + ":timeline")
-        identifier = st.selectbox(
-            "Exact GPU reservations for job", sorted(drawn_ids), key=key + ":branch-job"
-        )
-        record = next(row for row in episode["actions"] if row["job_id"] == identifier)
-        branches = pd.DataFrame.from_records(record["branches"])
-        branches = branches.rename(
-            columns={"node": "logical_node", "gpu": "node_local_gpu"}
-        )
-        for name in ("start", "end"):
-            branches[name] = branches[name].map(utc)
-        paged_table(branches, key + ":branch-page", page_size=50)
 
 
 @st.fragment(run_every=5)
@@ -534,6 +406,144 @@ def player(folder, identity, metadata):
         st.error(f"Cannot faithfully display this trace: {exc}")
 
 
+def queues(view, episode, key):
+    st.subheader("All virtual clusters")
+    columns = st.columns(4)
+    for row in view["clusters"]:
+        with columns[row["vc"] % 4]:
+            with st.container(border=True):
+                marker = " · selected" if row["selected"] else ""
+                st.markdown(f"**VC {row['vc']}{marker}**")
+                st.write(f"{row['nodes']} nodes · {row['capacity']} GPU slots")
+                factor = episode["initial"]["topology"]["carbon_multipliers"][row["vc"]]
+                st.caption(f"Synthetic carbon multiplier: {factor:.4f}")
+                st.write(f"Running: **{row['running']}** · Idle now: **{row['idle']}**")
+                st.write(
+                    f"Waiting jobs: {row['waiting_jobs']} · Partial: {row['partial_jobs']}"
+                )
+                st.caption(
+                    f"Release-heap available: {row['available']} · Pressure: {row['pressure_seconds']/60:.2f} min"
+                )
+    st.caption(
+        "VC IDs are zero-based. Idle now counts no currently executing branch; a reserved future gap can be idle but unavailable under the simulator's release heap. Warm occupancy is conservative whole-node reservation."
+    )
+    vc = st.selectbox(
+        "Queue / timeline VC",
+        ["All"] + list(range(len(view["clusters"]))),
+        format_func=lambda value: value if value == "All" else f"VC {value}",
+        key=key + ":vc",
+    )
+    include_complete = st.checkbox(
+        "Include completed jobs", key=key + ":include-completed"
+    )
+    jobs = [
+        row
+        for row in view["jobs"]
+        if (vc == "All" or row["vc"] == vc)
+        and (include_complete or row["state"] != "completed")
+    ]
+    st.subheader("Arrival-ordered queue details")
+    table = pd.DataFrame(jobs)
+    if not table.empty:
+        table = table.sort_values(["vc", "step"])
+        for name in ("submit", "first_start", "last_start", "end"):
+            table[name] = table[name].map(utc)
+    shown = paged_table(table, key + ":queue-page")
+    if view["warm"]:
+        with st.expander("Initial warm reservations still active"):
+            warm = pd.DataFrame(view["warm"])
+            for name in ("start", "end"):
+                warm[name] = warm[name].map(utc)
+            paged_table(warm, key + ":warm-page")
+    if not jobs:
+        return
+    with st.expander("Reservation timeline for this queue page", expanded=False):
+        st.caption(
+            "Only jobs on the selected table page are drawn. Branches with identical start/end are grouped and labeled by count; exact node/GPU assignments are available below."
+        )
+        drawn_ids = set(shown["job_id"].tolist())
+        bars = []
+        for record in episode["actions"][: len(view["jobs"])]:
+            if record["job_id"] not in drawn_ids:
+                continue
+            groups = {}
+            for branch in record["branches"]:
+                pair = (float(branch["start"]), float(branch["end"]))
+                groups[pair] = groups.get(pair, 0) + 1
+            for (start, end), count in groups.items():
+                bars.append(
+                    dict(
+                        Job=f"VC {record['action']} · Job {record['job_id']}",
+                        Start=pd.to_datetime(start, unit="s", utc=True),
+                        End=pd.to_datetime(end, unit="s", utc=True),
+                        Branches=count,
+                        Seconds=end - start,
+                    )
+                )
+        if bars:
+            figure = px.timeline(
+                pd.DataFrame(bars),
+                x_start="Start",
+                x_end="End",
+                y="Job",
+                color="Branches",
+                hover_data=["Seconds"],
+            )
+            figure.update_yaxes(autorange="reversed")
+            figure.add_vline(x=view["time"] * 1000, line_dash="dash")
+            figure.update_layout(height=max(300, min(1000, len(drawn_ids) * 28)))
+            chart(figure, key + ":timeline")
+        identifier = st.selectbox(
+            "Exact GPU reservations for job", sorted(drawn_ids), key=key + ":branch-job"
+        )
+        record = next(row for row in episode["actions"] if row["job_id"] == identifier)
+        branches = pd.DataFrame.from_records(record["branches"])
+        branches = branches.rename(
+            columns={"node": "logical_node", "gpu": "node_local_gpu"}
+        )
+        for name in ("start", "end"):
+            branches[name] = branches[name].map(utc)
+        paged_table(branches, key + ":branch-page", page_size=50)
+
+
+def episode_rewards(episode, position, key):
+    """Show actual stored float32 replay rewards and separate unshaped utility."""
+    actions = episode["actions"]
+    if not actions:
+        return
+    field = st.radio(
+        "Episode reward curve",
+        ["Learning feedback", "Unshaped business utility"],
+        horizontal=True,
+        key=key + ":reward-type",
+    )
+    reward_field = (
+        "agent_rewards" if field == "Learning feedback" else "agent_objective_rewards"
+    )
+    values = np.asarray([row[reward_field] for row in actions], dtype=float)
+    cumulative = np.vstack([np.zeros(3), np.cumsum(values, axis=0)])
+    # Full curve provides context; the vertical marker and metrics show the selected prefix.
+    frame = pd.DataFrame(cumulative, columns=AGENT_NAMES)
+    frame["Action"] = np.arange(len(frame))
+    figure = px.line(
+        frame.melt("Action", var_name="Agent", value_name="Reward"),
+        x="Action",
+        y="Reward",
+        color="Agent",
+        color_discrete_map=COLORS,
+    )
+    figure.add_vline(x=position, line_dash="dash", line_color="#718096")
+    chart(figure, key + ":reward-curve")
+    for index, column in enumerate(st.columns(3)):
+        column.metric(
+            AGENT_NAMES[index] + " prefix reward", f"{cumulative[position, index]:.6f}"
+        )
+    st.caption(
+        "The curve includes the recorded full episode for context. Queue playback uses only the selected prefix. Terminal shaping is not a carbon saving."
+    )
+
+
+# MISCELLANEOUS: old summaries without action traces
 def legacy_view(folder):
     st.warning(
         "Legacy summary only: this run did not record every action. Queue playback and exact missing returns cannot be reconstructed."
@@ -591,73 +601,67 @@ def legacy_view(folder):
     st.json(summary)
 
 
-def main():
-    st.set_page_config(page_title="Scheduling inspector", page_icon="🔎", layout="wide")
-    st.title("Scheduling inspector")
-    st.caption("Read-only · arrival-driven VC routing · all displayed clocks are UTC")
-    st.warning(
-        "Power and emissions are provisional. Shaped reward is not carbon savings. This page cannot start or control training."
+# MISCELLANEOUS: formatting, widgets, and episode cache
+def utc(value):
+    """Format every simulated clock explicitly as UTC, not the browser timezone."""
+    return datetime.fromtimestamp(value, timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def chart(figure, key):
+    figure.update_layout(margin=dict(l=15, r=15, t=35, b=15), legend_title_text="")
+    st.plotly_chart(figure, width="stretch", key=key)
+
+
+def paged_table(frame, key, page_size=40):
+    """Explicit pagination: every row is reachable without dumping huge queues."""
+    if frame.empty:
+        st.caption("No matching rows at this clock.")
+        return frame
+    pages = math.ceil(len(frame) / page_size)
+    if pages > 1:
+        if key in st.session_state and st.session_state[key] > pages:
+            st.session_state[key] = pages
+        page = st.number_input(
+            "Table page", min_value=1, max_value=pages, value=1, key=key
+        )
+    else:
+        page = 1
+    start = (int(page) - 1) * page_size
+    shown = frame.iloc[start : start + page_size]
+    st.caption(
+        f"Rows {start + 1}-{start + len(shown)} of {len(frame)}. Page {page}/{pages}."
     )
-    folders = discover_runs(ROOT)
-    if not folders:
-        st.info(
-            "No saved runs yet. Run `make inspect-demo` in a terminal to record one May heuristic episode without RL learning."
-        )
-        return
-    folder = st.sidebar.selectbox("Run", folders, format_func=lambda path: path.name)
-    st.sidebar.button("Refresh catalog", on_click=lambda: None)
-    st.sidebar.caption(
-        "No checkpoints or source datasets are loaded by this interface."
+    st.dataframe(shown, hide_index=True, width="stretch")
+    return shown
+
+
+def sync_position(source, number_key, slider_key):
+    """Widget callbacks run before rendering; keep direct entry/slider in sync."""
+    value = int(st.session_state[source])
+    st.session_state[number_key] = value
+    st.session_state[slider_key] = value
+
+
+def move_position(delta, maximum, number_key, slider_key):
+    value = max(0, min(maximum, int(st.session_state[number_key]) + delta))
+    st.session_state[number_key] = value
+    st.session_state[slider_key] = value
+
+
+@st.cache_data(max_entries=4, show_spinner=False)
+def cached_episode(path, identity, revision):
+    """Bounded episode cache; file/WAL identity invalidates it on live writes/recovery."""
+    return read_episode(path, identity)
+
+
+def revision(folder):
+    return tuple(
+        (path.name, path.stat().st_size, path.stat().st_mtime_ns)
+        # Shared-memory lock bookkeeping can change during read-only access;
+        # only the database/WAL signal a change in committed episode content.
+        for path in (folder / DATABASE, folder / (DATABASE + "-wal"))
+        if path.is_file()
     )
-    st.sidebar.markdown("[Jump to episode playback](#episode-playback)")
-    try:
-        if not (folder / DATABASE).exists():
-            legacy_view(folder)
-            return
-        metadata, episodes = read_overview(folder / DATABASE)
-        if metadata["kind"] == "heuristic diagnostic":
-            st.info(
-                "Heuristic diagnostic — not trained-policy performance. No RL learning occurred."
-            )
-        if not episodes:
-            st.info(
-                "The trace database exists but its first episode batch has not committed yet."
-            )
-            return
-        phase = st.sidebar.selectbox(
-            "Phase", list(dict.fromkeys(row["phase"] for row in episodes))
-        )
-        seed = st.sidebar.selectbox(
-            "Seed", sorted({row["seed"] for row in episodes if row["phase"] == phase})
-        )
-        chosen = [
-            row for row in episodes if row["phase"] == phase and row["seed"] == seed
-        ]
-        labels = {
-            row[
-                "id"
-            ]: f"{row['number']} · {row['day']} · {row['status']} · {row['steps']} actions"
-            for row in chosen
-        }
-        identity = st.sidebar.selectbox(
-            "Episode",
-            list(labels),
-            format_func=labels.get,
-            key=f"episode:{folder}:{phase}:{seed}",
-        )
-        with st.expander("Run identity / frozen settings"):
-            st.json(metadata)
-        report = folder / "diagnostic_report.json"
-        if report.exists():
-            with st.expander("Measured diagnostic overhead and storage projection"):
-                st.json(json.loads(report.read_text()))
-        st.header("Training / episode overview")
-        overview(folder, phase, seed)
-        st.divider()
-        st.header("Episode playback")
-        player(folder, identity, metadata)
-    except (ValueError, KeyError, TypeError, OSError) as exc:
-        st.error(f"Cannot read this run: {exc}")
 
 
 if __name__ == "__main__":

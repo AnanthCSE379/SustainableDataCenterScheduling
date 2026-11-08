@@ -13,6 +13,7 @@ import numpy as np
 from .data import profile_cost, timestamp
 
 
+# CORE: compute the carbon and QoS terms and combine them for each learner.
 def components(carbon_kg, qos, mode="paper", carbon_scale_kg=None):
     """Return float[2] business components, before preferences or shaping.
 
@@ -69,6 +70,7 @@ def learning_components(objective, reference_kg, carbon_scale_kg, centered=False
     return np.asarray(objective, float) - offset
 
 
+# CORE: congestion shaping.
 def reservation_potential(pressure_seconds, strength=0.1, time_scale_seconds=3600.0):
     """Bounded negative RMS reservation pressure, not a routing-diversity bonus.
 
@@ -106,6 +108,7 @@ def potential_difference(before, after, gamma, terminal=False):
     return float(gamma * (0.0 if terminal else after) - before)
 
 
+# SETUP: calibrate the reward scale from May jobs.
 def fit_carbon_scale(bundle, days, topology):
     """Mean provisional job kg, fit-day arrivals and outcomes strictly before May 22.
 

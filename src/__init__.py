@@ -9,6 +9,7 @@ from types import ModuleType
 from . import data, model, environment
 
 
+# MISCELLANEOUS: import aliases for existing cached data and checkpoints.
 def _checkpoint_alias(name, module):
     """Register an OLD dotted import path as the SAME current module in memory.
 
