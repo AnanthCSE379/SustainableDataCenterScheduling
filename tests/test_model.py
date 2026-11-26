@@ -1,207 +1,274 @@
-"""D3QN equations, masks, learning and checkpoint payloads."""
+"""Unit tests for paper D3QN base agent, Polyak soft update, and Q-stats."""
+
+from __future__ import annotations
 
 from copy import deepcopy
+import unittest
 import numpy as np
-import pytest
 import torch
 from torch import nn
-from src.model import D3QN, D3QNConfig, DuelingNetwork, InferenceAgent, double_target
 
-torch.set_num_threads(1)
+from src.model import (
+    BatchedDuelingNetwork,
+    D3QN,
+    D3QNConfig,
+    DuelingNetwork,
+    InferenceAgent,
+    SharedReplayBuffer,
+    double_target,
+    resolve_device,
+)
 
 
-class Fixed(nn.Module):
-    """Return known Q values so target calculations can be checked by hand."""
-
-    def __init__(self, values):
+class _FixedNet(nn.Module):
+    def __init__(self, vals):
         super().__init__()
-        self.register_buffer("values", torch.tensor(values, dtype=torch.float))
+        self.register_buffer("vals", torch.tensor(vals, dtype=torch.float32))
 
     def forward(self, x):
-        return self.values.expand(len(x), -1)
+        return self.vals.expand(len(x), -1)
 
 
-def small(seed=0):
-    return D3QN(
-        2,
-        2,
-        D3QNConfig(
+class TestPaperD3QN(unittest.TestCase):
+    def test_paper_network_architecture_dimensions(self):
+        # Section IV-A: 3x128 trunk + 64-32 value/advantage heads, 11-dim Eq.3 input, 8 VCs
+        net = DuelingNetwork(state_dim=11, action_dim=8)
+        trunk_widths = [m.out_features for m in net.trunk if isinstance(m, nn.Linear)]
+        val_widths = [m.out_features for m in net.value if isinstance(m, nn.Linear)]
+        adv_widths = [m.out_features for m in net.advantage if isinstance(m, nn.Linear)]
+        self.assertEqual(trunk_widths, [128, 128, 128])
+        self.assertEqual(val_widths, [64, 32, 1])
+        self.assertEqual(adv_widths, [64, 32, 8])
+        self.assertEqual(net(torch.zeros(4, 11)).shape, (4, 8))
+
+    def test_eq12_dueling_aggregation_identity(self):
+        net = DuelingNetwork(2, 3, hidden=(4,), heads=())
+        with torch.no_grad():
+            for p in net.parameters():
+                p.zero_()
+            net.value[0].bias.fill_(2.0)
+            net.advantage[0].bias.copy_(torch.tensor([1.0, 3.0, 5.0]))
+        out = net(torch.zeros(2, 2))
+        expected = torch.tensor([[0.0, 2.0, 4.0], [0.0, 2.0, 4.0]])
+        self.assertTrue(torch.allclose(out, expected))
+
+    def test_eq11_double_dqn_masked_target(self):
+        res = double_target(
+            _FixedNet([10.0, 1.0]),
+            _FixedNet([3.0, 7.0]),
+            torch.zeros(3, 2),
+            torch.tensor([[True, True], [False, True], [False, False]]),
+            torch.tensor([2.0, 2.0, 2.0]),
+            torch.tensor([False, False, True]),
+            gamma=0.5,
+        )
+        # Row 0: online picks 0 -> target[0]=3 -> 2 + 0.5*3 = 3.5
+        # Row 1: action 0 masked, online picks 1 -> target[1]=7 -> 2 + 0.5*7 = 5.5
+        # Row 2: terminal -> 2.0
+        self.assertTrue(torch.allclose(res, torch.tensor([3.5, 5.5, 2.0])))
+
+    def test_polyak_soft_target_update_direction_is_correct(self):
+        # CRITICAL FIX CHECK: tau=0.01 must give 0.99*old_target + 0.01*online (NOT 0.01*old + 0.99*online!)
+        cfg = D3QNConfig(
+            tau=0.01,
+            batch_size=4,
+            learning_starts=4,
+            replay_capacity=16,
+            hidden=(8,),
+            heads=(4,),
+            seed=0,
+        )
+        agent = D3QN(2, 2, preference=(1.0, 1.0), config=cfg)
+        buf = SharedReplayBuffer(16, 2, 2)
+        for _ in range(8):
+            vr = np.array([0.3, 1.8], dtype=np.float32)
+            agent.observe_reward(vr)
+            buf.append(np.zeros(2, np.float32), 0, vr, np.zeros(2, np.float32), True, np.array([False, False]))
+        with torch.no_grad():
+            for p in agent.target.parameters():
+                p.fill_(10.0)
+        loss = agent.learn(buf)
+        self.assertIsNotNone(loss)
+        for tgt_p, src_p in zip(agent.target.parameters(), agent.model.parameters()):
+            expected = 0.99 * 10.0 + 0.01 * src_p
+            self.assertTrue(torch.allclose(tgt_p, expected, atol=1e-5))
+
+    def test_epsilon_decay_schedule(self):
+        agent = D3QN(2, 2, config=D3QNConfig(batch_size=4, learning_starts=4, replay_capacity=16))
+        self.assertAlmostEqual(agent.epsilon, 0.4)
+        agent.end_episode()
+        self.assertAlmostEqual(agent.epsilon, 0.4 * 0.995)
+        for _ in range(500):
+            agent.end_episode()
+        self.assertAlmostEqual(agent.epsilon, 0.1)
+
+    def test_learns_distinct_preferences_and_updates_q_stats(self):
+        # State [1,0]: action 0 has low carbon/low QoS; action 1 has high carbon/high QoS
+        cfg = D3QNConfig(
             batch_size=16,
             learning_starts=16,
-            replay_capacity=100,
+            replay_capacity=64,
             hidden=(16, 16),
             heads=(8,),
-            seed=seed,
-        ),
-    )
-
-
-def test_dueling_identity():
-    n = DuelingNetwork(2, 3, hidden=(4,), heads=())
-    with torch.no_grad():
-        for p in n.parameters():
-            p.zero_()
-        n.value[0].bias.fill_(2)
-        n.advantage[0].bias.copy_(torch.tensor([1.0, 3.0, 5.0]))
-    assert torch.equal(
-        n(torch.zeros(2, 2)), torch.tensor([[0.0, 2.0, 4.0], [0.0, 2.0, 4.0]])
-    )
-
-
-def test_double_mask_terminal_elapsed():
-    result = double_target(
-        Fixed([10.0, 1.0]),
-        Fixed([3.0, 7.0]),
-        torch.zeros(3, 2),
-        torch.tensor([[True, True], [False, True], [False, False]]),
-        torch.tensor([2.0, 2.0, 2.0]),
-        torch.tensor([False, False, True]),
-        torch.tensor([1.0, 2.0, 1.0]),
-        0.5,
-    )
-    assert torch.allclose(result, torch.tensor([3.5, 3.75, 2.0]))
-
-
-def test_validation_and_copy():
-    with pytest.raises(ValueError):
-        D3QNConfig(replay_capacity=10, learning_starts=1000)
-    a = small()
-    with pytest.raises(ValueError):
-        a.remember(np.zeros(2), 0, np.nan, np.zeros(2), False, [True, True])
-    s = np.ones(2)
-    a.remember(s, 0, 1, s, False, [True, True])
-    s[:] = 99
-    assert np.array_equal(a.memory.arrays["states"][0], [1, 1])
-    assert all(not p.requires_grad for p in a.target.parameters())
-
-
-@pytest.mark.parametrize("seed", [0, 1, 2])
-def test_learning(seed):
-    a = small(seed)
-    for _ in range(20):
-        for s, best in [(np.array([1.0, 0.0]), 0), (np.array([0.0, 1.0]), 1)]:
-            for action in (0, 1):
-                a.remember(
-                    s, action, float(action == best), np.zeros(2), True, [False, False]
-                )
-    # At the production 1e-4 rate, this deliberately tiny network requires
-    # more than 500 updates; convergence was measured at 2,000 across seeds.
-    for _ in range(2000):
-        assert np.isfinite(a.learn())
-    assert a.q_values([1.0, 0.0]).argmax() == 0
-    assert a.q_values([0.0, 1.0]).argmax() == 1
-
-
-def test_resume_equivalence():
-    a = small()
-    for _ in range(30):
-        a.remember(np.ones(2), 1, 2.0, np.zeros(2), True, [False, False])
-    a.learn()
-    b = D3QN.from_payload(deepcopy(a.checkpoint_payload()))
-    # Same sampled minibatch and Adam state must yield bit-identical updates.
-    la = a.learn()
-    lb = b.learn()
-    assert la == lb
-    assert all(
-        torch.equal(p, q) for p, q in zip(a.model.parameters(), b.model.parameters())
-    )
-
-
-def test_requested_gamma_and_episode_exploration():
-    assert D3QNConfig().gamma == 0.99
-    a = small()
-    assert a.epsilon == 0.4
-    a.steps = 100
-    assert a.epsilon == 0.4  # Actions do not decay the episode-based schedule.
-    a.end_episode()
-    assert a.epsilon == pytest.approx(0.4 * 0.995)
-    for _ in range(276):
-        a.end_episode()
-    assert a.episodes == 277 and a.epsilon == 0.1
-    for _ in range(10):
-        a.end_episode()
-    assert a.epsilon == 0.1
-
-
-def test_exploration_resume_equivalence():
-    a = small()
-    for _ in range(17):
-        a.end_episode()
-    b = D3QN.from_payload(a.checkpoint_payload())
-    assert b.episodes == 17 and b.epsilon == a.epsilon
-    a.end_episode()
-    b.end_episode()
-    assert a.epsilon == b.epsilon == pytest.approx(0.4 * 0.995**18)
-
-
-@pytest.mark.parametrize("decay", [0.0, -1.0, 1.1, float("nan"), float("inf")])
-def test_invalid_exploration_decay(decay):
-    with pytest.raises(ValueError):
-        D3QNConfig(epsilon_decay=decay)
-
-
-def test_invalid_exploration_schedule():
-    with pytest.raises(ValueError):
-        D3QNConfig(epsilon_schedule="unknown")
-
-
-@pytest.mark.parametrize(
-    "convention,online_weight", [("paper", 0.99), ("standard", 0.01)]
-)
-def test_target_update_matches_explicit_convention(convention, online_weight):
-    a = D3QN(
-        2,
-        2,
-        D3QNConfig(
-            batch_size=2,
-            learning_starts=2,
-            replay_capacity=10,
-            target_update=convention,
-            hidden=(4,),
-            heads=(),
-        ),
-    )
-    for _ in range(2):
-        a.remember(np.zeros(2), 0, 1, np.zeros(2), True, [False, False], minutes=999)
-    with torch.no_grad():
-        for p in a.target.parameters():
-            p.fill_(10.0)
-    a.learn()
-    for target, online in zip(a.target.parameters(), a.model.parameters()):
-        assert torch.allclose(
-            target, 10 * (1 - online_weight) + online * online_weight, atol=1e-6
+            learning_rate=1e-3,
+            seed=0,
         )
+        ce_agent = D3QN(2, 2, preference=(1.8, 0.2), config=cfg)
+        qos_agent = D3QN(2, 2, preference=(0.2, 1.8), config=cfg)
+        buf = SharedReplayBuffer(64, 2, 2)
+        s = np.array([1.0, 0.0], dtype=np.float32)
+        # Action 0: high G=0.45 (clean), low F=1.1 (low QoS)
+        # Action 1: low G=0.10 (dirty), high F=2.0 (perfect QoS)
+        r0 = np.array([0.45, 1.10], dtype=np.float32)
+        r1 = np.array([0.10, 2.00], dtype=np.float32)
+        for _ in range(32):
+            for a, r in ((0, r0), (1, r1)):
+                ce_agent.observe_reward(r)
+                qos_agent.observe_reward(r)
+                buf.append(s, a, r, np.zeros(2, np.float32), True, np.array([False, False]))
+        for _ in range(300):
+            ce_agent.learn(buf)
+            qos_agent.learn(buf)
 
+        # Carbon-heavy agent must prefer action 0; QoS-heavy agent must prefer action 1!
+        self.assertEqual(int(ce_agent.q_values(s).argmax()), 0)
+        self.assertEqual(int(qos_agent.q_values(s).argmax()), 1)
+        # Algorithm 1 line 16: q_stats must be populated
+        self.assertGreater(ce_agent.q_stats.count, 0)
+        self.assertGreater(ce_agent.q_stats.std, 0.0)
 
-def test_production_architecture_dimensions():
-    n = DuelingNetwork(28, 8)
-    assert [
-        layer.out_features for layer in n.trunk[0] if isinstance(layer, nn.Linear)
-    ] == [128, 128, 128]
-    assert [
-        layer.out_features for layer in n.value if isinstance(layer, nn.Linear)
-    ] == [64, 32, 1]
-    assert [
-        layer.out_features for layer in n.advantage if isinstance(layer, nn.Linear)
-    ] == [64, 32, 8]
-    assert n(torch.zeros(3, 28)).shape == (3, 8)
+        # Inference export must match online standardized_q bit-for-bit
+        inf = InferenceAgent(deepcopy(ce_agent.inference_payload()))
+        self.assertTrue(np.allclose(inf.standardized_q(s), ce_agent.standardized_q(s)))
 
+    def test_checkpoint_resume_exact_equivalence(self):
+        cfg = D3QNConfig(batch_size=8, learning_starts=8, replay_capacity=32, hidden=(8,), heads=(4,), seed=1)
+        a = D3QN(2, 2, preference=(1.0, 1.0), config=cfg)
+        buf = SharedReplayBuffer(32, 2, 2)
+        for i in range(16):
+            vr = np.array([0.2 + 0.01 * i, 1.5], dtype=np.float32)
+            a.observe_reward(vr)
+            buf.append(np.ones(2, np.float32), i % 2, vr, np.zeros(2, np.float32), True, np.array([False, False]))
+        a.learn(buf)
+        b = D3QN.from_payload(deepcopy(a.checkpoint_payload()))
+        buf_b = SharedReplayBuffer(32, 2, 2)
+        buf_b.load_state_dict(deepcopy(buf.state_dict()))
+        self.assertAlmostEqual(a.learn(buf), b.learn(buf_b), places=10)
+        for p1, p2 in zip(a.model.parameters(), b.model.parameters()):
+            self.assertTrue(torch.equal(p1, p2))
 
-def test_input_scaling_survives_checkpoint_and_compact_inference():
-    """Static feature divisors must be identical online, in targets and in exports."""
-    agent = D3QN(
-        3, 2, D3QNConfig(hidden=(8,), heads=(4,), input_scale=(1.0, 10.0, 100.0))
-    )
-    state = np.array([0.2, 30.0, 400.0], dtype=np.float32)
-    expected = agent.q_values(state)
-    with torch.no_grad():
-        assert np.array_equal(
-            agent.target(torch.from_numpy(state)[None])[0].numpy(), expected
+    def test_batched_dueling_network_matches_individual_networks_exactly(self):
+        nets = [DuelingNetwork(11, 8, input_scale=(1.0,) * 11) for _ in range(3)]
+        batched = BatchedDuelingNetwork.from_single_state_dicts(
+            [n.state_dict() for n in nets],
+            state_dim=11,
+            action_dim=8,
+            hidden=(128, 128, 128),
+            heads=(64, 32),
+            input_scale=(1.0,) * 11,
         )
-    payload = agent.checkpoint_payload()
-    restored = D3QN.from_payload(payload)
-    exported = InferenceAgent(
-        {key: payload[key] for key in ("config", "states", "actions", "online")}
-    )
-    assert np.array_equal(restored.q_values(state), expected)
-    assert np.array_equal(exported.q_values(state), expected)
+        x = torch.randn(5, 11)
+        x_b = x.unsqueeze(0).expand(3, 5, 11)
+        with torch.no_grad():
+            out_b = batched(x_b)
+            for i, net in enumerate(nets):
+                self.assertTrue(torch.allclose(out_b[i], net(x), atol=1e-5))
+        # Round-trip export back to single state dicts matches exactly
+        exported = batched.to_single_state_dicts()
+        for i, net in enumerate(nets):
+            for k, v in net.state_dict().items():
+                self.assertTrue(torch.equal(exported[i][k], v))
+
+    def test_resolve_device_cpu_and_auto(self):
+        dev, note = resolve_device("cpu")
+        self.assertEqual(dev.type, "cpu")
+        self.assertIn("cpu", note)
+        dev_a, _ = resolve_device("auto", batch_size=16)
+        self.assertIn(dev_a.type, ("cpu", "mps", "cuda"))
+
+    def test_batched_dueling_network_layer_norm_exact_equivalence(self):
+        nets = [
+            DuelingNetwork(12, 8, hidden=(32, 32), heads=(16,), input_scale=(1.0,) * 12, layer_norm=True)
+            for _ in range(3)
+        ]
+        batched = BatchedDuelingNetwork.from_single_state_dicts(
+            [n.state_dict() for n in nets],
+            state_dim=12,
+            action_dim=8,
+            hidden=(32, 32),
+            heads=(16,),
+            input_scale=(1.0,) * 12,
+            layer_norm=True,
+        )
+        x = torch.randn(7, 12)
+        x_b = x.unsqueeze(0).expand(3, 7, 12)
+        with torch.no_grad():
+            out_b = batched(x_b)
+            for i, net in enumerate(nets):
+                self.assertTrue(torch.allclose(out_b[i], net(x), atol=1e-5))
+        exported = batched.to_single_state_dicts()
+        for i, net in enumerate(nets):
+            for k, v in net.state_dict().items():
+                self.assertTrue(torch.equal(exported[i][k], v))
+
+    def test_huber_loss_and_layer_norm_ensemble_stabilization_and_checkpoint(self):
+        from src.model import BatchedD3QNEnsemble
+        from src.evaluate import EDRLScheduler
+
+        cfg_huber = D3QNConfig(
+            batch_size=8,
+            learning_starts=8,
+            replay_capacity=32,
+            hidden=(16, 16),
+            heads=(8,),
+            loss_type="huber",
+            huber_delta=1.0,
+            layer_norm=True,
+            tau=0.005,
+            learning_rate=1e-4,
+            seed=3,
+        )
+        ens = BatchedD3QNEnsemble(
+            4, 3, preferences=[(1.8, 0.2), (1.0, 1.0), (0.2, 1.8)], config=cfg_huber
+        )
+        buf = SharedReplayBuffer(32, 4, 3)
+        for i in range(16):
+            vr = np.array([0.2 + 0.01 * i, 1.2 + 0.02 * i], dtype=np.float32)
+            ens.observe_reward(vr)
+            buf.append(
+                np.full(4, float(i + 1), dtype=np.float32),
+                i % 3,
+                vr,
+                np.full(4, float(i + 2), dtype=np.float32),
+                i == 15,
+                np.array([True, True, True]),
+            )
+        losses = ens.learn(buf)
+        self.assertIsNotNone(losses)
+        self.assertEqual(len(losses), 3)
+        self.assertTrue(all(np.isfinite(x) and x >= 0.0 for x in losses))
+
+        # Checkpoint round-trip must reproduce identical next-step losses
+        restored = BatchedD3QNEnsemble.from_checkpoint(deepcopy(ens.checkpoint_payload()))
+        buf2 = SharedReplayBuffer(32, 4, 3)
+        buf2.load_state_dict(deepcopy(buf.state_dict()))
+        l1 = ens.learn(buf)
+        l2 = restored.learn(buf2)
+        for a_val, b_val in zip(l1, l2):
+            self.assertAlmostEqual(a_val, b_val, places=10)
+
+        # Inference export + EDRLScheduler fused batched net must match single InferenceAgent
+        payloads = ens.inference_payloads()
+        inf_agents = [InferenceAgent(deepcopy(p)) for p in payloads]
+        top = dict(node_counts=[1, 1, 1], carbon_multipliers=[1.0, 1.1, 1.2], gpus_per_node=4)
+        sched = EDRLScheduler(inf_agents, top)
+        s = np.array([0.2, 1.0, 0.05, 4.0], dtype=np.float32)
+        with torch.no_grad():
+            x_b = torch.from_numpy(s).view(1, 1, 4).expand(3, 1, 4)
+            q_batched = sched._batched_net(x_b)[:, 0, :].numpy()
+            for idx, ag in enumerate(inf_agents):
+                self.assertTrue(np.allclose(q_batched[idx], ag.q_values(s), atol=1e-5))
+
+
+if __name__ == "__main__":
+    unittest.main()

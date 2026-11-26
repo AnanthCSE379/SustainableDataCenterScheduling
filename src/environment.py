@@ -1,872 +1,665 @@
-"""Arrival-driven VC routing with FIFO GPU reservations.
+"""Arrival-driven Virtual Cluster (VC) job scheduling environment.
 
-Recorded duration is a KNOWN-LENGTH simulation input. Future power and carbon
-settle per-job rewards but never enter observations. There is no minute clock.
-V4 retains additive rewards/service masks and adds centered learning feedback
-plus a reservation-pressure potential. The original paper reward is legacy-only.
+Implements Section II (Eqs. 1-9) of Wang et al., "Multi-Objective Low-Carbon
+Scheduling Method for Data Centers Based on Ensemble Reinforcement Learning"
+(IEEE Transactions on Smart Grid, Vol. 17, No. 1, Jan. 2026):
 
-One action is a zero-based virtual-cluster (VC) index. Every legal action routes
-exactly one arrival; it cannot hold, reject or reorder jobs. Absolute timestamps
-are UTC Unix seconds; observation durations are converted to days before the
-network applies the static scales. See docs/code_guide.md for all indices/keys.
+- Eq. (1): Job_i = (J_i^{id}, J_i^{at}, J_i^{gpu}, J_i^{L})
+- Eq. (2): VC_j  = (VC_j^{id}, VC_j^{num}, VC_j^{CI}), VC_j^{CI} ~ U[1.0, 1.2]
+- Eq. (3): S_i   = [J_i^{at}, J_i^{gpu}, J_i^{L}, N_t^{VC_1}, ..., N_t^{VC_J}]
+- Eq. (4): A     = {VC_1^{id}, ..., VC_J^{id}} (capacity-feasible VCs; busy VCs
+           remain legal and queue jobs in non-preemptive FIFO order)
+- Eq. (5)-(7): QoS reward F(R_i^{QoS}) = 1 + J_i^L / (max_k T_{i,k}^{wait} + J_i^L)
+- Eq. (8)-(9): Carbon emission R_i^{CE} and G(R_i^{CE}) = 1 / (1 + ln(e + R_i^{CE}))
+- Eq. (13): step() returns vector reward (G(R_i^{CE}), F(R_i^{QoS}))
 """
 
+from __future__ import annotations
+
 import copy
-import heapq
 import numpy as np
-from .data import profile_cost
+
+from .data import Carbon, Job, PUESeries, gpu_branch_cost, profile_cost
 from .rewards import (
-    components as reward_components,
-    scalarize,
-    learning_components,
-    reservation_potential,
-    potential_difference,
+    actual_running_time,
+    qos_reward,
+    reward_vector,
+    scaled_carbon_reward,
+    scaled_qos_reward,
 )
 
-PROTOCOL = "paper-vc-v4"
+PROTOCOL = "edrl-paper-v1"
 
 
-# CORE: scheduling environment
+def virtual_topology(
+    capacity_nodes: int,
+    largest_job_gpus: int,
+    count: int = 8,
+    seed: int = 0,
+    gpus_per_node: int = 4,
+    node_labels: list[int] | None = None,
+) -> dict:
+    """Partition cluster nodes into `count` virtual clusters (Eq. 2).
+
+    Ensures at least one VC has enough GPUs for the largest job in the workload,
+    splits remaining nodes evenly across the other VCs, and assigns each VC a
+    reproducible scaled carbon intensity factor VC_j^{CI} ~ Uniform[1.0, 1.2].
+    """
+    if count < 2:
+        raise ValueError("virtual cluster count must be >= 2")
+    if gpus_per_node < 1:
+        raise ValueError("gpus_per_node must be >= 1")
+    min_nodes_for_largest = max(1, int(np.ceil(largest_job_gpus / gpus_per_node)))
+    if min_nodes_for_largest > capacity_nodes:
+        raise ValueError(
+            f"largest job ({largest_job_gpus} GPUs) exceeds cluster capacity "
+            f"({capacity_nodes * gpus_per_node} GPUs)"
+        )
+    if capacity_nodes - min_nodes_for_largest < count - 1:
+        raise ValueError("insufficient cluster capacity for requested VC count")
+
+    # If even split already fits the largest job, keep all VCs balanced!
+    base_even = capacity_nodes // count
+    if base_even >= min_nodes_for_largest:
+        node_counts = [
+            base_even + (1 if i < capacity_nodes % count else 0) for i in range(count)
+        ]
+    else:
+        remaining = capacity_nodes - min_nodes_for_largest
+        node_counts = [min_nodes_for_largest] + [
+            remaining // (count - 1) + (1 if i < remaining % (count - 1) else 0)
+            for i in range(count - 1)
+        ]
+
+    rng = np.random.default_rng(seed)
+    carbon_multipliers = rng.uniform(1.0, 1.2, size=count).tolist()
+
+    top = dict(
+        node_counts=node_counts,
+        vc_gpus=[n * gpus_per_node for n in node_counts],
+        carbon_multipliers=carbon_multipliers,
+        gpus_per_node=int(gpus_per_node),
+        seed=int(seed),
+    )
+    if node_labels is not None:
+        top["node_labels"] = list(node_labels)
+    return top
+
+
 class SchedulingEnv:
-    """Arrival-driven, known-length simulation with deterministic FIFO reservations.
+    """Paper-faithful arrival-driven multi-VC GPU job scheduling simulator.
 
-    Constructor inputs:
-        jobs: this submitted cohort; sorted by (submission, job_id).
-        carbon: Carbon series covering execution and permitted draining.
-        capacity: physical-node count, NOT GPU count.
-        start/arrivals_end/deadline: UTC seconds. Arrivals lie in [start, arrivals_end);
-            every simulated branch must finish by deadline.
-        topology: VC sizes, GPU slots per node, factors and frozen reward settings.
-        warm_jobs/warm_bindings: already-running historical work and original nodes.
-        weights: [carbon_weight, qos_weight] for reported scalar rewards.
+    Each step assigns one arriving job to a capacity-feasible virtual cluster.
+    Inside the chosen VC, the job claims the J_i^{gpu} earliest-available
+    distinct GPUs in non-preemptive FIFO order.
 
-    Important mutable records (kept stable for checkpoint compatibility):
-        slots[vc]: min-heap of (release_utc_seconds, vc_local_slot_index).
-        slot_nodes[vc][slot]: corresponding zero-based logical node index.
-        assignments[job_id]: [(logical_node, node_local_gpu, start, end), ...].
-        routes[job_id]: selected VC index; starts/ends are first/last branch times.
-        reward_components: raw business [carbon, QoS] components, one row per job.
-        learning_reward_components: separately centered components for replay.
-        shaping_rewards: shared scalar potential-difference terms for replay.
-
-    Branches of one job may start separately, as in the paper mechanism. This
-    is not a validated gang/MPI execution model for real M100 deployment.
+    Returns the 2-objective vector reward [G(R_i^{CE}), F(R_i^{QoS})] (Eq. 13).
     """
 
-    # CORE: apply one routing decision and return its reward
-    def step(self, action):
-        """Route one job and return (next_state, learning_reward, done, truncated, info).
+    def __init__(
+        self,
+        jobs: list[Job],
+        carbon: Carbon,
+        capacity: int,
+        start: float,
+        arrivals_end: float | None = None,
+        topology: dict | None = None,
+        warm_jobs: list[Job] | tuple[Job, ...] = (),
+        warm_bindings: dict[int, list[int]] | None = None,
+        gpu_power_watts: float = 600.0,
+        power_mode: str = "paper",
+        state_mode: str = "paper",
+        allow_carbon_wrap: bool = True,
+        pue: PUESeries | None = None,
+    ):
+        self.jobs = sorted(jobs, key=lambda j: (j.request.submit, j.request.job_id))
+        if not self.jobs:
+            raise ValueError("SchedulingEnv requires at least one job")
+        if len({j.request.job_id for j in self.jobs}) != len(self.jobs):
+            raise ValueError("duplicate job IDs in cohort")
 
-        done means every cohort job is reserved and its FULL tail is accounted.
-        truncated means a branch would exceed coverage; that job is not committed
-        and metrics() must reject the case.
+        self.carbon = carbon
+        self.capacity = int(capacity)
+        self.start = float(start)
+        self.arrivals_end = (
+            float(arrivals_end) if arrivals_end is not None else self.start + 86400.0
+        )
+        self.gpu_power_watts = float(gpu_power_watts)
+        self.power_mode = str(power_mode)
+        self.state_mode = str(state_mode)
+        self.allow_carbon_wrap = bool(allow_carbon_wrap)
+        self.pue = pue
 
-        info includes raw/centered reward components, shaping and reference cost,
-        actual carbon/QoS, service status, job/VC IDs and the NEXT action mask.
-        """
-        # 1. Check legality and complete-tail coverage BEFORE changing reservations.
-        plan = self.preview(action)
-        potential_before = self.potential()
-        decision = self.service_decision() if self.service_enabled else None
-        job = self.jobs[self.cursor]
-        request, outcome = job.request, job.outcome
-        if max(end for _, _, end in plan) > self.deadline:
-            self.truncated = True
-            return (
-                self.observation(),
-                0.0,
-                False,
-                True,
-                dict(
-                    action_mask=self.mask(),
-                    job_id=request.job_id,
-                    reason="complete execution tail lacks allowed carbon coverage",
-                ),
+        if self.power_mode not in ("paper", "trace"):
+            raise ValueError(f"unknown power_mode: {self.power_mode}")
+        if self.state_mode not in ("paper", "paper_ci"):
+            raise ValueError(f"unknown state_mode: {self.state_mode}")
+        if self.gpu_power_watts <= 0 or not np.isfinite(self.gpu_power_watts):
+            raise ValueError("gpu_power_watts must be positive and finite")
+
+        self.topology = copy.deepcopy(
+            topology
+            or dict(
+                node_counts=[self.capacity],
+                carbon_multipliers=[1.0],
+                gpus_per_node=4,
             )
-        for _ in plan:
-            heapq.heappop(self.slots[action])
-        # 2. Commit the selected branch reservations and concrete node/GPU mapping.
-        for slot, _, end in plan:
-            heapq.heappush(self.slots[action], (end, slot))
-        self.routes[request.job_id] = int(action)
-        self.assignments[request.job_id] = [
-            (int(self.slot_nodes[action][slot]), slot % self.gpus_per_node, start, end)
-            for slot, start, end in plan
+        )
+        self.node_counts = tuple(int(n) for n in self.topology["node_counts"])
+        self.gpus_per_node = int(self.topology["gpus_per_node"])
+        self.factors = np.asarray(self.topology["carbon_multipliers"], dtype=np.float64)
+        self.vc_capacities = np.asarray(self.node_counts, dtype=np.int64) * self.gpus_per_node
+        self.num_vcs = len(self.node_counts)
+
+        if (
+            sum(self.node_counts) != self.capacity
+            or any(n < 1 for n in self.node_counts)
+            or self.gpus_per_node < 1
+            or self.factors.shape != (self.num_vcs,)
+            or not np.isfinite(self.factors).all()
+            or (self.factors < 1.0).any()
+            or (self.factors > 1.2 + 1e-12).any()
+        ):
+            raise ValueError("invalid VC topology or carbon intensity factors")
+
+        max_vc_cap = int(self.vc_capacities.max())
+        for job in self.jobs:
+            if not (self.start <= job.request.submit < self.arrivals_end):
+                raise ValueError(f"job {job.job_id} arrival outside [start, arrivals_end)")
+            if job.runtime <= 0 or not np.isfinite(job.runtime):
+                raise ValueError(f"job {job.job_id} has invalid runtime")
+            if job.gpus < 1 or job.gpus > max_vc_cap:
+                raise ValueError(
+                    f"job {job.job_id} requires {job.gpus} GPUs > largest VC ({max_vc_cap})"
+                )
+
+        self.warm_jobs = list(warm_jobs)
+        self.warm_bindings = dict(warm_bindings or {})
+
+        # Precompute logical node mapping for VC slots
+        offsets = np.r_[0, np.cumsum(self.node_counts)]
+        self._node_offsets = offsets
+        self.slot_nodes = [
+            np.repeat(np.arange(offsets[v], offsets[v + 1]), self.gpus_per_node)
+            for v in range(self.num_vcs)
         ]
-        self.starts[request.job_id] = min(start for _, start, _ in plan)
-        self.ends[request.job_id] = max(end for _, _, end in plan)
-        # Keep the identified job-power profile. Divide it equally among GPU
-        # branches when their start times differ; total execution energy stays fixed.
-        counts = {}
-        for _, start, _ in plan:
-            counts[start] = counts.get(start, 0) + 1
-        energy_kwh = emissions_kg = 0.0
-        for start, count in counts.items():
-            branch_energy_kwh, branch_emissions_kg = profile_cost(
-                outcome, self.carbon, start
-            )
-            energy_kwh += branch_energy_kwh * count / len(plan)
-            emissions_kg += (
-                branch_emissions_kg * count / len(plan) * self.factors[action]
-            )
-        self._account(energy_kwh, emissions_kg, outcome.quality)
-        # 3. Keep physical/business utility separate from all learning adjustments.
 
-        # IMPORTANT
-        qos = outcome.runtime / (self.ends[request.job_id] - request.submit)
-        paper_components = reward_components(emissions_kg, qos, "paper")
-        objective_components = reward_components(
-            emissions_kg, qos, self.reward_mode, self.carbon_scale_kg
+        # Precompute initial warm-job occupancy & emissions (identical across resets!)
+        self._initial_releases, self._warm_busy, self._warm_energy_kwh, self._warm_carbon_kg = (
+            self._build_warm_state()
         )
-        reference_kg = (
-            profile_cost(outcome, self.carbon, request.submit)[1]
-            * float(np.mean(self.factors))
-            if self.reward_centering
-            else 0.0
-        )
-        centered_components = learning_components(
-            objective_components,
-            reference_kg,
-            self.carbon_scale_kg,
-            self.reward_centering,
-        )
-        (
-            self.job_energy[request.job_id],
-            self.job_emissions[request.job_id],
-            self.job_qos[request.job_id],
-        ) = (energy_kwh, emissions_kg, qos)
-        self.reward_components.append(objective_components.tolist())
-        self.paper_reward_components.append(paper_components.tolist())
-        self.learning_reward_components.append(centered_components.tolist())
-        self.reference_carbon_kg.append(reference_kg)
-        service = dict(
-            enabled=self.service_enabled,
-            fallback=False,
-            violation=False,
-            wait_seconds=self.ends[request.job_id] - request.submit - outcome.runtime,
-            allowed_wait_seconds=None,
-            excess_wait_seconds=0.0,
-        )
-        if decision is not None:
-            # Fallback is an explicit observed limitation, not a fabricated SLA pass.
-            excess = max(0.0, service["wait_seconds"] - decision["allowed_wait"])
-            if excess <= 1e-9:
-                excess = 0.0
-            service.update(
-                fallback=decision["fallback"],
-                violation=excess > 0,
-                allowed_wait_seconds=decision["allowed_wait"],
-                excess_wait_seconds=excess,
+        self.reset()
+
+    def _build_warm_state(self):
+        node_ends: dict[int, float] = {}
+        labels = self.topology.get("node_labels")
+        if labels is not None:
+            logical = {node: idx for idx, node in enumerate(labels)}
+        else:
+            all_warm_nodes = sorted(
+                {
+                    n
+                    for j in self.warm_jobs
+                    for n in self.warm_bindings.get(j.job_id, range(j.request.nodes))
+                }
             )
-            if excess:
-                self.service_violation_excess[request.job_id] = excess
-            if decision["fallback"]:
-                self.service_fallback_job_ids.append(request.job_id)
-            self.service_restricted_decisions += int(
-                np.count_nonzero(decision["mask"])
-                < np.count_nonzero(decision["capacity"])
+            logical = {node: idx for idx, node in enumerate(all_warm_nodes)}
+
+        warm_energy = 0.0
+        warm_kg = 0.0
+        for job in self.warm_jobs:
+            out, req = job.outcome, job.request
+            if not (out.original_start < self.start < out.original_end):
+                continue
+            raw_nodes = self.warm_bindings.get(req.job_id, list(range(req.nodes)))
+            mapped = [logical[n] for n in raw_nodes if n in logical]
+            for ln in mapped:
+                if 0 <= ln < self.capacity:
+                    node_ends[ln] = max(node_ends.get(ln, self.start), out.original_end)
+
+            if mapped:
+                vc_ids = np.searchsorted(self._node_offsets[1:], mapped, side="right")
+                vc_ids = np.clip(vc_ids, 0, self.num_vcs - 1)
+                factor = float(np.mean(self.factors[vc_ids]))
+            else:
+                factor = float(np.mean(self.factors))
+
+            if self.power_mode == "trace" and out.edges is not None and out.watts is not None:
+                ekwh, ekg = profile_cost(
+                    out,
+                    self.carbon,
+                    out.original_start,
+                    left=self.start - out.original_start,
+                    allow_wrap=self.allow_carbon_wrap,
+                    pue=self.pue,
+                )
+                warm_energy += ekwh
+                warm_kg += ekg * factor
+            else:
+                starts = np.full(req.gpus, self.start, dtype=np.float64)
+                ends = np.full(req.gpus, out.original_end, dtype=np.float64)
+                ekwh, eg = gpu_branch_cost(
+                    starts,
+                    ends,
+                    self.carbon,
+                    self.gpu_power_watts,
+                    allow_wrap=self.allow_carbon_wrap,
+                    pue=self.pue,
+                )
+                warm_energy += ekwh
+                warm_kg += (eg * factor) / 1000.0
+
+        initial_releases = [
+            np.array(
+                [node_ends.get(int(node), self.start) for node in nodes],
+                dtype=np.float64,
             )
+            for nodes in self.slot_nodes
+        ]
+        return initial_releases, node_ends, warm_energy, warm_kg
+
+    def reset(self) -> np.ndarray:
+        """Reset cluster GPUs to pre-day warm occupancy and return initial state S_0."""
+        self.cursor = 0
+        self.steps = 0
+        self.time = self.jobs[0].request.submit
+        self.releases = [arr.copy() for arr in self._initial_releases]
+        self.warm_busy = dict(self._warm_busy)
+        self.warm_energy_kwh = self._warm_energy_kwh
+        self.warm_carbon_kg = self._warm_carbon_kg
+
+        self.routes: dict[int, int] = {}
+        self.starts: dict[int, float] = {}
+        self.ends: dict[int, float] = {}
+        self.waits: dict[int, float] = {}
+        self.assignments: dict[int, list[tuple[int, int, float, float]]] = {}
+        self.vc_slot_assignments: dict[int, list[tuple[int, int, float, float]]] = {}
+        self.job_energy_kwh: dict[int, float] = {}
+        self.job_carbon_g: dict[int, float] = {}
+        self.job_qos: dict[int, float] = {}
+        self.job_vector_rewards: list[list[float]] = []
+
+        self.cohort_energy_kwh = 0.0
+        self.cohort_carbon_g = 0.0
+        self.action_counts = np.zeros(self.num_vcs, dtype=np.int64)
+        self.carbon_extrapolated = False
+        return self.observation()
+
+    @property
+    def state_dim(self) -> int:
+        return (3 + self.num_vcs) + (1 if self.state_mode == "paper_ci" else 0)
+
+    def observation_scale(self) -> tuple[float, ...]:
+        """Static physical scale divisors so neural inputs stay O(1) without altering Eq. (3)."""
+        scales = [
+            1.0,  # J_i^{at} in days [0, 1)
+            float(self.vc_capacities.max()),  # J_i^{gpu}
+            1.0,  # J_i^{L} in days
+            *[float(c) for c in self.vc_capacities],  # N_t^{VC_j}
+        ]
+        if self.state_mode == "paper_ci":
+            scales.append(500.0)
+        return tuple(scales)
+
+    def observation(self) -> np.ndarray:
+        """Eq. (3): S_i = [J_i^{at}, J_i^{gpu}, J_i^{L}, N_t^{VC_1}, ..., N_t^{VC_J}]."""
+        if self.cursor >= len(self.jobs):
+            return np.zeros(self.state_dim, dtype=np.float32)
+        job = self.jobs[self.cursor]
+        now = self.time
+        idle = [float(np.count_nonzero(rel <= now)) for rel in self.releases]
+        vec = [
+            (job.request.submit - self.start) / 86400.0,
+            float(job.gpus),
+            job.runtime / 86400.0,
+            *idle,
+        ]
+        if self.state_mode == "paper_ci":
+            vec.append(self.carbon.at(now, allow_wrap=self.allow_carbon_wrap))
+        return np.asarray(vec, dtype=np.float32)
+
+    def mask(self) -> np.ndarray:
+        """Capacity-feasibility action mask bool[J] (Eq. 4).
+
+        Busy VCs remain legal so the agent can queue jobs for lower carbon intensity.
+        """
+        if self.cursor >= len(self.jobs):
+            return np.zeros(self.num_vcs, dtype=bool)
+        demand = self.jobs[self.cursor].gpus
+        return self.vc_capacities >= demand
+
+    def preview(self, action: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Return (chosen_slots, branch_starts, branch_ends) without mutating state."""
+        action = int(action)
+        if not (0 <= action < self.num_vcs) or not self.mask()[action]:
+            raise ValueError(
+                f"illegal action {action} for job {self.jobs[self.cursor].job_id} "
+                f"(demand={self.jobs[self.cursor].gpus}, cap={self.vc_capacities[action] if 0 <= action < self.num_vcs else 'OOB'})"
+            )
+        job = self.jobs[self.cursor]
+        demand = job.gpus
+        rel = self.releases[action]
+        if demand == 1:
+            chosen = np.array([int(np.argmin(rel))], dtype=np.int64)
+        else:
+            # Stable mergesort preserves exact (release_time, slot_index) FIFO order
+            chosen = np.argsort(rel, kind="mergesort")[:demand]
+        starts = np.maximum(job.request.submit, rel[chosen])
+        ends = starts + job.runtime
+        return chosen, starts, ends
+
+    def step(self, action: int):
+        """Assign arriving job to virtual cluster `action` (Eq. 4-9, 13).
+
+        Returns:
+            next_obs: float32[state_dim]
+            vec_reward: float32[2] = [G(R_i^{CE}), F(R_i^{QoS})] (Eq. 13)
+            done: bool (True after all jobs on the day are scheduled)
+            truncated: bool (always False; full tails are always accounted)
+            info: dict with per-job physical metrics and next action_mask
+        """
+        action = int(action)
+        chosen, starts, ends = self.preview(action)
+        job = self.jobs[self.cursor]
+        req, out = job.request, job.outcome
+
+        # Commit non-preemptive FIFO GPU reservations
+        self.releases[action][chosen] = ends
+        if float(ends.max()) > self.carbon.end:
+            self.carbon_extrapolated = True
+
+        # Record concrete per-GPU placements
+        self.routes[req.job_id] = action
+        self.starts[req.job_id] = float(starts.min())
+        self.ends[req.job_id] = float(ends.max())
+        max_wait = float(starts.max() - req.submit)
+        self.waits[req.job_id] = max_wait
+
+        slot_nodes_vc = self.slot_nodes[action]
+        self.assignments[req.job_id] = [
+            (
+                int(slot_nodes_vc[s]),
+                int(s % self.gpus_per_node),
+                float(st),
+                float(et),
+            )
+            for s, st, et in zip(chosen, starts, ends)
+        ]
+        self.vc_slot_assignments[req.job_id] = [
+            (action, int(s), float(st), float(et))
+            for s, st, et in zip(chosen, starts, ends)
+        ]
+
+        # Eq. (5)-(7): QoS reward
+        j_t = actual_running_time(max_wait, job.runtime)
+        r_qos = qos_reward(job.runtime, j_t)
+        f_qos = scaled_qos_reward(r_qos)
+
+        # Eq. (8)-(9): Carbon emission & scaled carbon reward
+        if self.power_mode == "trace" and out.edges is not None and out.watts is not None:
+            unique_starts, counts = np.unique(starts, return_counts=True)
+            energy_kwh = 0.0
+            base_kg = 0.0
+            n_branches = float(len(starts))
+            for st, cnt in zip(unique_starts, counts):
+                ekwh, ekg = profile_cost(
+                    out,
+                    self.carbon,
+                    float(st),
+                    allow_wrap=self.allow_carbon_wrap,
+                    pue=self.pue,
+                )
+                frac = float(cnt) / n_branches
+                energy_kwh += ekwh * frac
+                base_kg += ekg * frac
+            r_ce = base_kg * 1000.0 * float(self.factors[action])
+        else:
+            energy_kwh, base_g = gpu_branch_cost(
+                starts,
+                ends,
+                self.carbon,
+                self.gpu_power_watts,
+                allow_wrap=self.allow_carbon_wrap,
+                pue=self.pue,
+            )
+            r_ce = base_g * float(self.factors[action])
+
+        g_ce = scaled_carbon_reward(r_ce)
+        vec_r = np.array([g_ce, f_qos], dtype=np.float32)
+
+        self.job_energy_kwh[req.job_id] = energy_kwh
+        self.job_carbon_g[req.job_id] = r_ce
+        self.job_qos[req.job_id] = r_qos
+        self.job_vector_rewards.append([g_ce, f_qos])
+        self.cohort_energy_kwh += energy_kwh
+        self.cohort_carbon_g += r_ce
         self.action_counts[action] += 1
+
         self.cursor += 1
         self.steps += 1
-        self._decision_cache = None
-        done = self.cursor == len(self.jobs)
-        # 4. Advance to the next arrival, or drain all recorded tails on completion.
-        self.time = (
-            max(
+        done = self.cursor >= len(self.jobs)
+        if done:
+            max_end = max(
                 [
                     self.arrivals_end,
                     *self.ends.values(),
                     *[j.outcome.original_end for j in self.warm_jobs],
                 ]
             )
-            if done
-            else self.jobs[self.cursor].request.submit
-        )
-        potential_after = 0.0 if done else self.potential()
-        # 5. The same gamma as D3QN makes shaping telescope across complete cases.
-        shaping_reward = potential_difference(
-            potential_before, potential_after, self.shaping_gamma, terminal=done
-        )
-        self.shaping_rewards.append(shaping_reward)
-        objective_reward = scalarize(
-            objective_components, self.weights, self.reward_mode
-        )
-        reward = (
-            scalarize(centered_components, self.weights, self.reward_mode)
-            + shaping_reward
-        )
-        info = dict(
-            job_id=request.job_id,
-            virtual_cluster=int(action),
-            carbon_kg=emissions_kg,
-            carbon_grams=emissions_kg * 1000,
-            qos=qos,
-            carbon_reward=float(paper_components[0]),
-            qos_reward=float(paper_components[1]),
-            reward_components=objective_components.tolist(),
-            discount_steps=1.0,
-            action_mask=self.mask(),
-            paper_reward_components=paper_components.tolist(),
-            reward_mode=self.reward_mode,
-            service=service,
-            learning_reward_components=centered_components.tolist(),
-            objective_reward=objective_reward,
-            reference_carbon_kg=reference_kg,
-            shaping_reward=shaping_reward,
-            potential_before=potential_before,
-            potential_after=potential_after,
-            gpu_demand_source=self.demand_sources[request.job_id],
-        )
-        return self.observation(), reward, done, False, info
-
-    # CORE: observation, legal routes, and GPU reservation plan
-    def observation(self):
-        """Build the policy vector, float32, without outcome power or future CI.
-
-        With J VCs, the ordered blocks are:
-        [arrival_day, GPU_demand, known_runtime_days, J idle_GPU_counts]
-        + [J maximum_branch_wait_days, last_completed_CI] for queue modes
-        + [J reservation_pressure_days] for queue_pressure mode.
-
-        Sizes are 3+J (paper), 4+2J (queue_carbon), 4+3J (queue_pressure).
-        Thus eight-VC v4 returns 28 values. Terminal/truncated vectors are zero.
-        observation_scale() gives the separate network divisors for each field.
-        """
-        if self.cursor == len(self.jobs) or self.truncated:
-            return np.zeros(len(self.observation_scale()), np.float32)
-        job = self.jobs[self.cursor]
-        idle = [sum(end <= self.time for end, _ in slots) for slots in self.slots]
-        state = [
-            (job.request.submit - self.start) / 86400,
-            self.demands[job.request.job_id],
-            job.outcome.runtime / 86400,
-            *idle,
-        ]
-        if self.observation_mode in ("queue_carbon", "queue_pressure"):
-            # Known-length reservation calendar, not future arrivals/carbon.
-            # Max branch wait is exactly the wait entering this job's QoS.
-            state += (self.service_decision()["waits"] / 86400).tolist()
-            # Historical bin values are not assumed published at bin start.
-            # Use only the last completely elapsed bin (API latency beyond a
-            # full bin is still an explicit deployment assumption).
-            state.append(self.carbon.at(self.time - self.carbon.step))
-        if self.observation_mode == "queue_pressure":
-            state += (self.reservation_pressure() / 86400).tolist()
-        return np.asarray(state, np.float32)
-
-    def mask(self):
-        """Return bool[J] for exploration/inference/direct step legality."""
-        return (
-            self.service_decision()["mask"].copy()
-            if self.service_enabled
-            else self.capacity_mask()
-        )
-
-    def preview(self, action):
-        """Return [(vc_local_slot, start_utc, end_utc), ...] without mutation.
-
-        Reserve distinct earliest-available slots; break equal-release ties by
-        slot index. Validation calls mask(), so a caller cannot bypass service
-        constraints by choosing a capacity-legal but service-illegal action.
-        """
-        if not 0 <= action < len(self.slots) or not self.mask()[action]:
-            raise ValueError("invalid/masked virtual-cluster action")
-        job = self.jobs[self.cursor]
-        chosen = heapq.nsmallest(self.demands[job.request.job_id], self.slots[action])
-        return [
-            (
-                slot,
-                max(job.request.submit, available),
-                max(job.request.submit, available) + job.outcome.runtime,
-            )
-            for available, slot in chosen
-        ]
-
-    def capacity_mask(self):
-        """Return bool[J]: can each VC fit this job at some time, ignoring service?
-
-        J is the number of VCs. Busy VCs may still fit by queuing. Terminal or
-        truncated states return all False because no further action is legal.
-        """
-        if self.cursor == len(self.jobs) or self.truncated:
-            return np.zeros(len(self.node_counts), bool)
-        return self.vc_capacities >= self.demands[self.jobs[self.cursor].request.job_id]
-
-    def service_decision(self):
-        """Return the current job's capacity/service decision, cached until step.
-
-        mask/capacity: bool[J], final legal mask and size-only mask respectively.
-        waits: float[J], maximum branch wait in seconds for capacity-legal VCs.
-        fallback: True if no capacity-legal VC meets the requested service bound.
-        allowed_wait: seconds, or None when no bound/action exists.
-
-        QoS >= q_min implies wait <= runtime × (1/q_min - 1). If no VC meets
-        the bound, retain minimum-wait ties rather than dropping the job. The
-        computation uses only reservations already made, not later arrivals.
-        """
-        capacity = self.capacity_mask()
-        waits = np.zeros(len(capacity))
-        if not capacity.any():
-            return dict(
-                mask=capacity,
-                capacity=capacity,
-                waits=waits,
-                fallback=False,
-                allowed_wait=None,
-            )
-        if self._decision_cache is not None:
-            return self._decision_cache
-        job = self.jobs[self.cursor]
-        demand = self.demands[job.request.job_id]
-        for action in np.flatnonzero(capacity):
-            available = max(
-                end for end, _ in heapq.nsmallest(demand, self.slots[action])
-            )
-            waits[action] = max(0.0, available - self.time)
-        allowed_wait = (
-            job.outcome.runtime * (1 / self.service_min_qos - 1)
-            if self.service_min_qos
-            else np.inf
-        )
-        if self.service_max_wait is not None:
-            allowed_wait = min(allowed_wait, self.service_max_wait)
-        allowed = capacity & (waits <= allowed_wait + 1e-9)
-        fallback = not allowed.any()
-        if fallback:
-            best = min(waits[capacity])
-            allowed = capacity & np.isclose(waits, best, rtol=0, atol=1e-9)
-        self._decision_cache = dict(
-            mask=allowed,
-            capacity=capacity,
-            waits=waits,
-            fallback=fallback,
-            allowed_wait=float(allowed_wait) if np.isfinite(allowed_wait) else None,
-        )
-        return self._decision_cache
-
-    # CORE: congestion feedback
-    def potential(self):
-        """Return bounded congestion potential Phi, or zero for unshaped runs."""
-        if self.reward_shaping == "none":
-            return 0.0
-        return reservation_potential(
-            self.reservation_pressure(), self.shaping_strength, self.shaping_time_scale
-        )
-
-    def reservation_pressure(self):
-        """Release horizon per GPU, including reservations of queued branches.
-
-        This is a congestion proxy, not measured utilization or remaining energy.
-        Independent branch starts can leave gaps before a reservation.
-        """
-        return np.asarray(
-            [
-                sum(max(0.0, end - self.time) for end, _ in slots) / len(slots)
-                for slots in self.slots
-            ]
-        )
-
-    # SETUP: initialise the episode and reserve already-running jobs
-    def __init__(
-        self,
-        jobs,
-        carbon,
-        capacity,
-        start,
-        arrivals_end,
-        deadline,
-        topology=None,
-        warm_jobs=(),
-        warm_bindings=None,
-        weights=(1.0, 1.0),
-    ):
-        self.jobs = sorted(jobs, key=lambda j: (j.request.submit, j.request.job_id))
-        self.carbon, self.capacity = carbon, int(capacity)
-        self.start, self.arrivals_end, self.deadline = (
-            float(start),
-            float(arrivals_end),
-            float(deadline),
-        )
-        self.weights = np.asarray(weights, float)
-        self.topology = copy.deepcopy(
-            topology
-            or dict(node_counts=[capacity], carbon_multipliers=[1.0], gpus_per_node=4)
-        )
-        self.node_counts = tuple(self.topology["node_counts"])
-        self.factors = np.asarray(self.topology["carbon_multipliers"], float)
-        self.gpus_per_node = int(self.topology["gpus_per_node"])
-        self.vc_capacities = np.asarray(self.node_counts, int) * self.gpus_per_node
-        self.observation_mode = self.topology.get("observation_mode", "paper")
-        self.reward_mode = self.topology.get("reward_mode", "paper")
-        self.carbon_scale_kg = self.topology.get("reward_scale", {}).get(
-            "carbon_scale_kg"
-        )
-        if self.reward_mode not in ("paper", "additive"):
-            raise ValueError("unknown reward mode")
-        if self.reward_mode == "additive":
-            reward_components(0.0, 1.0, self.reward_mode, self.carbon_scale_kg)
-        self.reward_centering = self.topology.get("reward_centering", False)
-        self.reward_shaping = self.topology.get("reward_shaping", "none")
-        self.shaping_strength = self.topology.get("shaping_strength", 0.1)
-        self.shaping_time_scale = self.topology.get(
-            "shaping_time_scale_seconds", 3600.0
-        )
-        self.shaping_gamma = self.topology.get("shaping_gamma", 0.99)
-        if (
-            type(self.reward_centering) is not bool
-            or self.reward_shaping not in ("none", "reservation_potential")
-            or (
-                (self.reward_centering or self.reward_shaping != "none")
-                and self.reward_mode != "additive"
-            )
-        ):
-            raise ValueError("reward centering/shaping requires additive rewards")
-        reservation_potential([0.0], self.shaping_strength, self.shaping_time_scale)
-        potential_difference(0.0, 0.0, self.shaping_gamma)
-        self.service_min_qos = float(self.topology.get("service_min_qos", 0.0))
-        self.service_max_wait = self.topology.get("service_max_wait_seconds")
-        if (
-            not np.isfinite(self.service_min_qos)
-            or not 0 <= self.service_min_qos <= 1
-            or (
-                self.service_max_wait is not None
-                and (
-                    not np.isfinite(self.service_max_wait) or self.service_max_wait < 0
-                )
-            )
-        ):
-            raise ValueError("invalid per-job service limits")
-        self.service_enabled = (
-            self.service_min_qos > 0 or self.service_max_wait is not None
-        )
-        if self.observation_mode not in ("paper", "queue_carbon", "queue_pressure"):
-            raise ValueError("unknown observation mode")
-        if self.reward_shaping != "none" and self.observation_mode != "queue_pressure":
-            raise ValueError("reservation shaping requires observed queue_pressure")
-        if (
-            not self.jobs
-            or len({j.request.job_id for j in self.jobs}) != len(self.jobs)
-            or not carbon.start <= start < arrivals_end <= deadline <= carbon.end
-        ):
-            raise ValueError("invalid jobs/window/carbon coverage")
-        if (
-            sum(self.node_counts) != capacity
-            or any(int(n) != n or n < 1 for n in self.node_counts)
-            or self.gpus_per_node < 1
-            or self.factors.shape != (len(self.node_counts),)
-            or not np.isfinite(self.factors).all()
-            or (self.factors < 1).any()
-            or (self.factors > 1.2).any()
-            or self.weights.shape != (2,)
-            or not np.isfinite(self.weights).all()
-            or (self.weights < 0).any()
-        ):
-            raise ValueError("invalid topology/preferences")
-        self.demands, self.demand_sources = {}, {}
-        for job in self.jobs:
-            request, outcome = job.request, job.outcome
-            if (
-                not start <= request.submit < arrivals_end
-                or not np.isfinite(outcome.runtime)
-                or outcome.runtime <= 0
-            ):
-                raise ValueError("invalid arrival or known job length")
-            validate_profile(job)
-            demand, source = gpu_demand(job, self.gpus_per_node)
-            if demand > max(self.vc_capacities):
-                raise ValueError(f"job {request.job_id} fits no virtual cluster")
-            self.demands[request.job_id], self.demand_sources[request.job_id] = (
-                demand,
-                source,
-            )
-        self.warm_jobs = list(warm_jobs)
-        if len({j.request.job_id for j in self.jobs + self.warm_jobs}) != len(
-            self.jobs
-        ) + len(self.warm_jobs):
-            raise ValueError("duplicate cohort/warm job IDs")
-        for job in self.warm_jobs:
-            validate_profile(job)
-        self.warm_bindings = warm_bindings or {}
-        self.reset()
-
-    def reset(self):
-        """Rebuild warm reservations and clear this case's mutable accounting.
-
-        A node with any historical warm allocation is conservatively occupied
-        on every GPU until its latest known warm end. Original labels are mapped
-        to logical node indices; policy-controlled jobs ignore original placement.
-        """
-        self._decision_cache = None
-        self.cursor = self.steps = 0
-        self.time = self.jobs[0].request.submit
-        offsets = np.r_[0, np.cumsum(self.node_counts)]
-        self.slot_nodes = [
-            np.repeat(np.arange(offsets[v], offsets[v + 1]), self.gpus_per_node)
-            for v in range(len(self.node_counts))
-        ]
-        node_ends = {}
-        for job in self.warm_jobs:
-            outcome, request = job.outcome, job.request
-            if (
-                not request.submit
-                <= outcome.original_start
-                < self.start
-                < outcome.original_end
-                or outcome.original_end > self.deadline
-                or outcome.original_end - outcome.original_start != outcome.runtime
-            ):
-                raise ValueError("warm execution outside window/tail coverage")
-            nodes = self.warm_bindings.get(request.job_id, tuple(range(request.nodes)))
-            if len(set(nodes)) != request.nodes:
-                raise ValueError("warm allocation does not match node demand")
-            for node in nodes:
-                node_ends[node] = max(
-                    node_ends.get(node, self.start), outcome.original_end
-                )
-        if len(node_ends) > self.capacity:
-            raise ValueError("warm node union exceeds capacity")
-        labels = self.topology.get("node_labels", sorted(node_ends))
-        logical = {node: i for i, node in enumerate(labels)}
-        if len(labels) > self.capacity or not set(node_ends).issubset(logical):
-            raise ValueError("warm nodes absent from frozen May topology")
-        busy = {logical[node]: end for node, end in node_ends.items()}
-        self.warm_busy = busy
-        self.slots = [
-            [(busy.get(int(node), self.start), slot) for slot, node in enumerate(nodes)]
-            for nodes in self.slot_nodes
-        ]
-        for slots in self.slots:
-            heapq.heapify(slots)
-        self.warm_reserved = len(node_ends)
-        self.starts, self.ends, self.routes, self.assignments = {}, {}, {}, {}
-        self.job_emissions, self.job_energy, self.job_qos = {}, {}, {}
-        self.total_energy = self.total_kg = self.measured_kg = self.estimated_kg = 0.0
-        self.warm_kg = self.warm_energy = 0.0
-        for job in self.warm_jobs:
-            nodes = self.warm_bindings.get(
-                job.request.job_id, tuple(range(job.request.nodes))
-            )
-            virtual_cluster_indices = np.searchsorted(
-                offsets[1:], [logical[n] for n in nodes], side="right"
-            )
-            factor = float(np.mean(self.factors[virtual_cluster_indices]))
-            energy, kg = profile_cost(
-                job.outcome,
-                self.carbon,
-                job.outcome.original_start,
-                self.start - job.outcome.original_start,
-            )
-            self._account(energy, kg * factor, job.outcome.quality)
-            self.warm_energy += energy
-            self.warm_kg += kg * factor
-        self.action_counts = np.zeros(len(self.node_counts), np.int64)
-        self.reward_components = []
-        self.paper_reward_components = []
-        self.learning_reward_components = []
-        self.shaping_rewards = []
-        self.reference_carbon_kg = []
-        self.initial_potential = self.potential()
-        self.service_violation_excess = {}
-        self.service_fallback_job_ids = []
-        self.service_restricted_decisions = 0
-        self.truncated = False
-        return self.observation()
-
-    # MISCELLANEOUS: feature scaling and accounting totals
-    def observation_scale(self):
-        """Static resource/unit scales; no data fitting or June statistics."""
-        # Durations/waits arrive in days; express them in hours for the network.
-        scale = [
-            1.0,
-            float(max(self.vc_capacities)),
-            1 / 24.0,
-            *self.vc_capacities.astype(float),
-        ]
-        if self.observation_mode in ("queue_carbon", "queue_pressure"):
-            scale += [1 / 24.0] * len(self.node_counts) + [1000.0]
-        if self.observation_mode == "queue_pressure":
-            scale += [1 / 24.0] * len(self.node_counts)
-        return tuple(float(value) for value in scale)
-
-    def _account(self, energy, kg, quality):
-        """Accumulate kWh/kg; legacy measured_kg means trace-provisional, not verified."""
-        self.total_energy += energy
-        self.total_kg += kg
-        if quality == "estimated":
-            self.estimated_kg += kg
+            self.time = float(max_end)
         else:
-            self.measured_kg += kg
+            self.time = self.jobs[self.cursor].request.submit
 
-    # MISCELLANEOUS: checkpoint and resume
-    def state_dict(self):
-        """Return {protocol, job_ids, topology, state} for exact mid-case resume.
-
-        Only mutable reservation/accounting fields are copied. Immutable datasets,
-        carbon profiles and predictors are not duplicated into every checkpoint.
-        """
-        # Compact mutable state: never pickle job traces/carbon/predictors here.
-        keys = (
-            "cursor",
-            "steps",
-            "time",
-            "slots",
-            "starts",
-            "ends",
-            "routes",
-            "assignments",
-            "job_emissions",
-            "job_energy",
-            "job_qos",
-            "total_energy",
-            "total_kg",
-            "measured_kg",
-            "estimated_kg",
-            "warm_kg",
-            "warm_energy",
-            "action_counts",
-            "reward_components",
-            "truncated",
-            "paper_reward_components",
-            "service_violation_excess",
-            "service_fallback_job_ids",
-            "service_restricted_decisions",
+        info = dict(
+            job_id=req.job_id,
+            virtual_cluster=action,
+            gpus=job.gpus,
+            runtime_seconds=job.runtime,
+            wait_seconds=max_wait,
+            qos=r_qos,
+            carbon_g=r_ce,
+            carbon_kg=r_ce / 1000.0,
+            energy_kwh=energy_kwh,
+            carbon_reward=g_ce,
+            qos_reward=f_qos,
+            vector_reward=[g_ce, f_qos],
+            action_mask=self.mask(),
         )
-        keys += (
-            "learning_reward_components",
-            "shaping_rewards",
-            "reference_carbon_kg",
-            "initial_potential",
-        )
-        return dict(
-            protocol=PROTOCOL,
-            job_ids=[j.request.job_id for j in self.jobs],
-            topology=self.topology,
-            state=copy.deepcopy({k: getattr(self, k) for k in keys}),
-        )
+        return self.observation(), vec_r, done, False, info
 
-    def load_state_dict(self, snapshot):
-        """Restore matching job order/topology/reward settings; discard derived caches."""
-        if (
-            snapshot.get("protocol") != PROTOCOL
-            or snapshot["topology"] != self.topology
-            or snapshot["job_ids"] != [j.request.job_id for j in self.jobs]
-        ):
-            raise ValueError(
-                "incompatible environment checkpoint; admission checkpoints cannot resume VC routing"
-            )
-        self.__dict__.update(copy.deepcopy(snapshot["state"]))
-        self._decision_cache = None
+    def verify_schedule(self) -> bool:
+        """Independently verify non-overlap, capacity, duration, and completeness."""
+        if self.cursor != len(self.jobs) or len(self.vc_slot_assignments) != len(self.jobs):
+            raise ValueError("incomplete schedule: not all jobs scheduled")
 
-    # MISCELLANEOUS: episode verification and reporting
-    def verify_assignments(self):
-        """Independent resource sweep: no two branches overlap a GPU."""
-        intervals = {}
-        for node, end in self.warm_busy.items():
-            for gpu in range(self.gpus_per_node):
-                intervals[(node, gpu)] = [(self.start, end)]
+        slot_intervals: dict[tuple[int, int], list[tuple[float, float]]] = {}
+        for vc in range(self.num_vcs):
+            for slot, rel_end in enumerate(self._initial_releases[vc]):
+                if rel_end > self.start:
+                    slot_intervals[(vc, slot)] = [(self.start, float(rel_end))]
+
         for job in self.jobs:
-            job_id = job.request.job_id
-            if (
-                job_id not in self.assignments
-                or len(self.assignments[job_id]) != self.demands[job_id]
-            ):
-                raise ValueError("missing/incorrect branch accounting")
-            allowed = set(self.slot_nodes[self.routes[job_id]].tolist())
-            if (
-                len({(n, g) for n, g, _, _ in self.assignments[job_id]})
-                != self.demands[job_id]
-            ):
-                raise ValueError("job must use distinct GPU branches")
-            for node, gpu, start, end in self.assignments[job_id]:
-                if (
-                    node not in allowed
-                    or not 0 <= gpu < self.gpus_per_node
-                    or start < job.request.submit
-                ):
-                    raise ValueError("invalid node/GPU assignment")
-                if end - start != job.outcome.runtime or end > self.deadline:
-                    raise ValueError("invalid branch execution length/tail")
-                intervals.setdefault((node, gpu), []).append((start, end))
-        for branches in intervals.values():
-            if any(a[1] > b[0] for a, b in zip(branches, branches[1:])):
-                raise ValueError("GPU resource overlap or FIFO reordering")
+            jid = job.job_id
+            branches = self.vc_slot_assignments.get(jid)
+            if not branches or len(branches) != job.gpus:
+                raise ValueError(f"job {jid}: missing or wrong branch count")
+            vc = self.routes[jid]
+            used_slots = set()
+            for b_vc, slot, st, et in branches:
+                if b_vc != vc or not (0 <= slot < self.vc_capacities[vc]):
+                    raise ValueError(f"job {jid}: invalid VC/slot assignment")
+                if slot in used_slots:
+                    raise ValueError(f"job {jid}: duplicate GPU slot in same job")
+                used_slots.add(slot)
+                if st < job.submit - 1e-9:
+                    raise ValueError(f"job {jid}: started before submission")
+                if abs((et - st) - job.runtime) > 1e-6:
+                    raise ValueError(f"job {jid}: branch duration mismatch")
+                slot_intervals.setdefault((vc, slot), []).append((st, et))
+
+        for key, intervals in slot_intervals.items():
+            for (s1, e1), (s2, e2) in zip(intervals, intervals[1:]):
+                if e1 > s2 + 1e-9:
+                    raise ValueError(f"GPU overlap or FIFO violation on VC/slot {key}")
         return True
 
-    def metrics(self):
-        """Verify a COMPLETE case and return its JSON-compatible metric mapping.
+    def schedule_records(self) -> list[dict]:
+        """Return concrete per-job scheduling table for export/inspection."""
+        records = []
+        for job in self.jobs:
+            jid = job.job_id
+            if jid not in self.routes:
+                continue
+            branches = self.vc_slot_assignments[jid]
+            records.append(
+                dict(
+                    job_id=jid,
+                    vc_id=self.routes[jid],
+                    gpus=job.gpus,
+                    submit_utc=job.submit,
+                    submit_hour=(job.submit - self.start) / 3600.0,
+                    start_min_utc=self.starts[jid],
+                    start_max_utc=max(b[2] for b in branches),
+                    end_max_utc=self.ends[jid],
+                    wait_seconds=self.waits[jid],
+                    runtime_seconds=job.runtime,
+                    qos=self.job_qos[jid],
+                    carbon_g=self.job_carbon_g[jid],
+                    carbon_kg=self.job_carbon_g[jid] / 1000.0,
+                    energy_kwh=self.job_energy_kwh[jid],
+                )
+            )
+        return records
 
-        Physical totals include warm work except cohort_emissions_kg_provisional.
-        Business utility, centered feedback and shaping are separate fields;
-        only unshaped business utility can rank v4 training checkpoints.
-        mean/p95 bounded slowdown use a 60-second runtime denominator floor.
-        The full key/type/unit table is in docs/code_guide.md.
-        """
-        if (
-            self.cursor != len(self.jobs)
-            or self.truncated
-            or len(self.ends) != len(self.jobs)
-        ):
-            raise ValueError("incomplete accounting: no carbon savings may be reported")
-        self.verify_assignments()
-        runtime = np.asarray([j.outcome.runtime for j in self.jobs])
-        wait = np.asarray(
-            [
-                self.ends[j.request.job_id] - j.request.submit - j.outcome.runtime
-                for j in self.jobs
-            ]
+    def running_gpu_profile(
+        self, hours: float = 36.0, bin_minutes: int = 30
+    ) -> dict[str, np.ndarray]:
+        """Compute running GPU count and carbon intensity over `hours` (for Fig. 5)."""
+        step_s = bin_minutes * 60.0
+        n_bins = int(round(hours * 3600.0 / step_s))
+        edges = self.start + np.arange(n_bins + 1, dtype=np.float64) * step_s
+        midpoints = edges[:-1] + 0.5 * step_s
+
+        # Event sweep for exact time-averaged running GPUs per bin
+        starts_list = []
+        ends_list = []
+        for vc in range(self.num_vcs):
+            for rel_end in self._initial_releases[vc]:
+                if rel_end > self.start:
+                    starts_list.append(self.start)
+                    ends_list.append(float(rel_end))
+        for branches in self.vc_slot_assignments.values():
+            for _, _, st, et in branches:
+                starts_list.append(st)
+                ends_list.append(et)
+
+        if not starts_list:
+            running = np.zeros(n_bins, dtype=np.float64)
+        else:
+            st_arr = np.asarray(starts_list, dtype=np.float64)
+            et_arr = np.asarray(ends_list, dtype=np.float64)
+            times, inv = np.unique(np.r_[st_arr, et_arr], return_inverse=True)
+            weights = np.r_[np.ones(len(st_arr)), -np.ones(len(et_arr))]
+            changes = np.bincount(inv, weights=weights)
+            occ = np.cumsum(changes)
+            integral = np.r_[0.0, np.cumsum(occ[:-1] * np.diff(times))]
+            idx = np.searchsorted(times, edges, side="right") - 1
+            safe = np.maximum(idx, 0)
+            vals = np.where(idx < 0, 0.0, integral[safe] + occ[safe] * (edges - times[safe]))
+            running = np.maximum(0.0, np.diff(vals) / step_s)
+
+        ci = np.array(
+            [self.carbon.at(t, allow_wrap=self.allow_carbon_wrap) for t in midpoints],
+            dtype=np.float64,
         )
-        slowdown = np.maximum(1.0, (runtime + wait) / np.maximum(runtime, 60.0))
-        job_count = len(self.jobs)
-        objective_components = np.asarray(self.reward_components)
-        centered_components = np.asarray(self.learning_reward_components)
-        paper_components = np.asarray(self.paper_reward_components)
-        objective_rewards = (
-            objective_components @ self.weights
-            if self.reward_mode == "additive"
-            else np.prod(objective_components**self.weights, axis=1)
+        return dict(
+            hours=(midpoints - self.start) / 3600.0,
+            timestamps=midpoints,
+            running_gpus=running,
+            carbon_intensity=ci,
         )
-        training_rewards = (
-            centered_components @ self.weights
-            if self.reward_mode == "additive"
-            else np.prod(centered_components**self.weights, axis=1)
+
+    def metrics(self) -> dict:
+        """Verify completed schedule and return comprehensive metrics."""
+        self.verify_schedule()
+        waits = np.array([self.waits[j.job_id] for j in self.jobs], dtype=np.float64)
+        qoses = np.array([self.job_qos[j.job_id] for j in self.jobs], dtype=np.float64)
+        carbons_g = np.array(
+            [self.job_carbon_g[j.job_id] for j in self.jobs], dtype=np.float64
         )
-        shaping_rewards = np.asarray(self.shaping_rewards)
-        centering_offsets = training_rewards - objective_rewards
-        training_rewards = training_rewards + shaping_rewards
-        discounts = self.shaping_gamma ** np.arange(job_count)
+        vec_rewards = np.asarray(self.job_vector_rewards, dtype=np.float64)
+        cohort_carbon_kg = float(self.cohort_carbon_g / 1000.0)
+        total_carbon_kg = cohort_carbon_kg + self.warm_carbon_kg
+        horizon_s = max(self.time - self.start, 1.0)
+        gpu_work_s = sum(j.gpus * j.runtime for j in self.jobs)
+
         return dict(
             protocol=PROTOCOL,
-            jobs=job_count,
-            completed=job_count,
+            jobs=len(self.jobs),
+            completed=len(self.jobs),
             unfinished=0,
-            decision_steps=self.steps,
-            reward_mode=self.reward_mode,
-            carbon_scale_kg=self.carbon_scale_kg,
-            objective_reward_mean=float(objective_rewards.mean()),
-            objective_reward_sum=float(objective_rewards.sum()),
-            training_reward_mean=float(training_rewards.mean()),
-            training_reward_sum=float(training_rewards.sum()),
-            mean_objective_components=objective_components.mean(axis=0).tolist(),
-            mean_learning_components=centered_components.mean(axis=0).tolist(),
-            reward_centering=self.reward_centering,
-            reward_shaping=self.reward_shaping,
-            reference_carbon_kg_sum=float(sum(self.reference_carbon_kg)),
-            centering_reward_sum=float(centering_offsets.sum()),
-            shaping_reward_sum=float(shaping_rewards.sum()),
-            discounted_objective_return=float(discounts @ objective_rewards),
-            discounted_training_return=float(discounts @ training_rewards),
-            discounted_centering_offset=float(discounts @ centering_offsets),
-            discounted_shaping_return=float(discounts @ shaping_rewards),
-            initial_potential=self.initial_potential,
-            service_guard_enabled=self.service_enabled,
-            service_min_qos=self.service_min_qos,
-            service_max_wait_seconds=self.service_max_wait,
-            service_violations=len(self.service_violation_excess),
-            service_fallbacks=len(self.service_fallback_job_ids),
-            service_violation_job_ids=sorted(self.service_violation_excess),
-            service_excess_wait_by_job={
-                str(k): v for k, v in self.service_violation_excess.items()
-            },
-            service_excess_wait_seconds=float(
-                sum(self.service_violation_excess.values())
-            ),
-            service_restricted_decisions=self.service_restricted_decisions,
-            gpu_branches=sum(self.demands.values()),
-            energy_kwh=self.total_energy,
-            emissions_kg_provisional=self.total_kg,
-            cohort_emissions_kg_provisional=sum(self.job_emissions.values()),
-            warm_emissions_kg_provisional=self.warm_kg,
-            trace_emissions_kg_provisional=self.measured_kg,
-            estimated_emissions_kg_provisional=self.estimated_kg,
-            trace_jobs=sum(j.outcome.quality != "estimated" for j in self.jobs),
-            estimated_jobs=sum(j.outcome.quality == "estimated" for j in self.jobs),
-            gpu_demand_sources={
-                s: list(self.demand_sources.values()).count(s)
-                for s in set(self.demand_sources.values())
-            },
-            recorded_job_states={
-                s: sum(j.outcome.state == s for j in self.jobs)
-                for s in {j.outcome.state for j in self.jobs}
-            },
-            paper_mean_qos=float(np.mean(list(self.job_qos.values()))),
-            mean_bsd=float(slowdown.mean()),
-            p95_bsd=float(np.quantile(slowdown, 0.95)),
-            mean_wait_seconds=float(wait.mean()),
-            p95_wait_seconds=float(np.quantile(wait, 0.95)),
+            cohort_carbon_kg=cohort_carbon_kg,
+            warm_carbon_kg=float(self.warm_carbon_kg),
+            total_carbon_kg=float(total_carbon_kg),
+            mean_carbon_g=float(carbons_g.mean()),
+            cohort_energy_kwh=float(self.cohort_energy_kwh),
+            total_energy_kwh=float(self.cohort_energy_kwh + self.warm_energy_kwh),
+            mean_qos=float(qoses.mean()),
+            min_qos=float(qoses.min()),
+            mean_wait_seconds=float(waits.mean()),
+            p95_wait_seconds=float(np.quantile(waits, 0.95)),
+            mean_carbon_reward=float(vec_rewards[:, 0].mean()),
+            mean_qos_reward=float(vec_rewards[:, 1].mean()),
             action_counts=self.action_counts.tolist(),
-            capacity=self.capacity,
-            virtual_cluster_nodes=list(self.node_counts),
+            vc_gpus=self.vc_capacities.tolist(),
             carbon_multipliers=self.factors.tolist(),
-            warm_reserved_nodes=self.warm_reserved,
-            throughput_jobs_per_hour=job_count / ((self.time - self.start) / 3600),
-            gpu_utilization=float(
-                sum(
-                    self.demands[j.request.job_id] * j.outcome.runtime
-                    for j in self.jobs
-                )
-                / (sum(self.vc_capacities) * (self.time - self.start))
-            ),
-            mean_carbon_reward=float(paper_components[:, 0].mean()),
-            mean_qos_reward=float(paper_components[:, 1].mean()),
-            paper_multiplicative_mean=float(
-                np.mean(np.prod(paper_components**self.weights, axis=1))
-            ),
+            makespan_hours=float(horizon_s / 3600.0),
+            gpu_utilization=float(gpu_work_s / (float(self.vc_capacities.sum()) * horizon_s)),
+            carbon_extrapolated=self.carbon_extrapolated,
         )
 
+    def state_dict(self) -> dict:
+        """Compact snapshot of mutable episode state for checkpoint/resume."""
+        return dict(
+            protocol=PROTOCOL,
+            cursor=self.cursor,
+            steps=self.steps,
+            time=self.time,
+            releases=[r.copy() for r in self.releases],
+            routes=dict(self.routes),
+            starts=dict(self.starts),
+            ends=dict(self.ends),
+            waits=dict(self.waits),
+            assignments=copy.deepcopy(self.assignments),
+            vc_slot_assignments=copy.deepcopy(self.vc_slot_assignments),
+            job_energy_kwh=dict(self.job_energy_kwh),
+            job_carbon_g=dict(self.job_carbon_g),
+            job_qos=dict(self.job_qos),
+            job_vector_rewards=copy.deepcopy(self.job_vector_rewards),
+            cohort_energy_kwh=self.cohort_energy_kwh,
+            cohort_carbon_g=self.cohort_carbon_g,
+            action_counts=self.action_counts.copy(),
+            carbon_extrapolated=self.carbon_extrapolated,
+        )
 
-# MISCELLANEOUS: topology, GPU demand, and power profile checks
-def virtual_topology(capacity, largest_job_nodes, count=8, seed=0, gpus_per_node=4):
-    """Partition May capacity; largest job fits, remaining nodes split evenly."""
-    if (
-        count < 2
-        or not 1 <= largest_job_nodes <= capacity
-        or capacity - largest_job_nodes < count - 1
-    ):
-        raise ValueError("insufficient capacity for requested virtual topology")
-    remaining = capacity - largest_job_nodes
-    sizes = [largest_job_nodes] + [
-        remaining // (count - 1) + (i < remaining % (count - 1))
-        for i in range(count - 1)
-    ]
-    return dict(
-        node_counts=sizes,
-        carbon_multipliers=np.random.default_rng(seed)
-        .uniform(1.0, 1.2, count)
-        .tolist(),
-        gpus_per_node=gpus_per_node,
-        seed=seed,
-    )
-
-
-def gpu_demand(job, gpus_per_node=4):
-    """Valid GPU requests; explicit allocated-node proxy for missing/CPU jobs."""
-    value = job.request.gpus
-    if not np.isfinite(value):
-        raise ValueError(f"nonfinite GPU request: job {job.request.job_id}")
-    if np.isfinite(value) and value > 0:
-        if value != int(value) or value > job.request.nodes * gpus_per_node:
-            raise ValueError(f"inconsistent GPU request: job {job.request.job_id}")
-        return int(value), "requested"
-    return job.request.nodes * gpus_per_node, (
-        "missing_gpu_proxy" if value < 0 else "cpu_only_proxy"
-    )
-
-
-def validate_profile(job):
-    """Reject malformed N-interval power profiles before any reservations change."""
-    outcome = job.outcome
-    edges, watts = np.asarray(outcome.edges), np.asarray(outcome.watts)
-    if (
-        edges.ndim != 1
-        or watts.ndim != 1
-        or len(edges) != len(watts) + 1
-        or len(watts) == 0
-        or edges[0] != 0
-        or edges[-1] != outcome.runtime
-        or not (np.diff(edges) > 0).all()
-        or not np.isfinite(edges).all()
-        or not np.isfinite(watts).all()
-        or (watts < 0).any()
-    ):
-        raise ValueError(f"invalid power profile: job {job.request.job_id}")
+    def load_state_dict(self, snap: dict) -> None:
+        if snap.get("protocol") != PROTOCOL:
+            raise ValueError("incompatible environment snapshot protocol")
+        self.cursor = int(snap["cursor"])
+        self.steps = int(snap["steps"])
+        self.time = float(snap["time"])
+        self.releases = [np.array(r, dtype=np.float64) for r in snap["releases"]]
+        self.routes = dict(snap["routes"])
+        self.starts = dict(snap["starts"])
+        self.ends = dict(snap["ends"])
+        self.waits = dict(snap["waits"])
+        self.assignments = copy.deepcopy(snap["assignments"])
+        self.vc_slot_assignments = copy.deepcopy(snap["vc_slot_assignments"])
+        self.job_energy_kwh = dict(snap["job_energy_kwh"])
+        self.job_carbon_g = dict(snap["job_carbon_g"])
+        self.job_qos = dict(snap["job_qos"])
+        self.job_vector_rewards = copy.deepcopy(snap["job_vector_rewards"])
+        self.cohort_energy_kwh = float(snap["cohort_energy_kwh"])
+        self.cohort_carbon_g = float(snap["cohort_carbon_g"])
+        self.action_counts = np.array(snap["action_counts"], dtype=np.int64)
+        self.carbon_extrapolated = bool(snap["carbon_extrapolated"])

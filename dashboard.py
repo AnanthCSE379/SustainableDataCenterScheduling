@@ -313,43 +313,34 @@ def player(folder, identity, metadata):
             details.loc[~details.capacity_legal, "candidate_wait_seconds"] = np.nan
             st.dataframe(details, hide_index=True, width="stretch")
             a, b, c, d = st.columns(4)
-            a.metric("Job QoS", f"{info['qos']:.6f}")
-            b.metric("Settled job carbon (provisional kg)", f"{info['carbon_kg']:.6f}")
-            c.metric("Shared shaping reward", f"{info['shaping_reward']:.6f}")
-            d.metric("Service fallback", str(info["service"]["fallback"]))
+            a.metric("Job QoS (Eq. 6)", f"{info['qos']:.6f}")
+            b.metric("Settled job carbon (kg)", f"{info['carbon_kg']:.6f}")
+            c.metric("G(R_CE) (Eq. 9)", f"{info.get('carbon_reward', 0.0):.6f}")
+            d.metric("F(R_QoS) (Eq. 7)", f"{info.get('qos_reward', 1.0 + info['qos']):.6f}")
             st.caption(
-                "Full execution cost is settled retrospectively at routing time. It is not energy already consumed at this clock, and future power/CI are not policy observations."
+                "Full execution cost is settled at routing time using the VC carbon factor and grid carbon intensity curve."
             )
             with st.expander(
-                "Reward breakdown, policy observation, Q scores and service details"
+                "Reward breakdown, policy observation, and Q scores"
             ):
                 reward_rows = []
+                vec_r = np.asarray(
+                    info.get(
+                        "vector_reward",
+                        [info.get("carbon_reward", 0.0), info.get("qos_reward", 1.0 + info["qos"])],
+                    ),
+                    dtype=float,
+                )
                 for index, preference in enumerate(metadata["preferences"]):
-                    components = np.asarray(info["learning_reward_components"], float)
-                    additive = info["reward_mode"] == "additive"
                     reward_rows.append(
                         dict(
                             Agent=AGENT_NAMES[index],
-                            Carbon_weight=preference[0],
-                            QoS_weight=preference[1],
-                            Carbon_learning_term=float(
-                                components[0] * preference[0]
-                                if additive
-                                else components[0] ** preference[0]
-                            ),
-                            QoS_learning_term=float(
-                                components[1] * preference[1]
-                                if additive
-                                else components[1] ** preference[1]
-                            ),
-                            Combine=(
-                                "sum + shaping" if additive else "product + shaping"
-                            ),
-                            Shared_shaping=info["shaping_reward"],
-                            Actual_float32_replay_reward=selected["agent_rewards"][
-                                index
-                            ],
-                            Business_utility=selected["agent_objective_rewards"][index],
+                            Lambda_CE=preference[0],
+                            Lambda_QoS=preference[1],
+                            G_CE_pow=float(vec_r[0] ** preference[0]),
+                            F_QoS_pow=float(vec_r[1] ** preference[1]),
+                            Multiplicative_P=selected["agent_objective_rewards"][index],
+                            Recorded_reward=selected["agent_rewards"][index],
                         )
                     )
                 st.dataframe(
@@ -358,19 +349,16 @@ def player(folder, identity, metadata):
                 st.json(
                     dict(
                         observation=selected["observation"],
-                        service=info["service"],
-                        raw_components=info["reward_components"],
-                        centered_components=info["learning_reward_components"],
-                        reference_carbon_kg=info["reference_carbon_kg"],
-                        potential_before=info["potential_before"],
-                        potential_after=info["potential_after"],
+                        vector_reward=vec_r.tolist(),
+                        carbon_g=info.get("carbon_g", info["carbon_kg"] * 1000.0),
+                        wait_seconds=info.get("wait_seconds", 0.0),
                     )
                 )
                 if selected["q_details"]:
                     st.json(selected["q_details"])
                 else:
                     st.caption(
-                        "Q scores were not evaluated for this random/heuristic action; none have been fabricated."
+                        "Q scores were not evaluated for this random/heuristic action."
                     )
         else:
             st.info(

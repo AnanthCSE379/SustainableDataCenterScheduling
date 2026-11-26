@@ -1,295 +1,126 @@
-"""Arrival/FIFO/resource mechanics and current observation layout."""
+"""Unit tests for the paper-faithful VC scheduling environment (Eqs. 1-9)."""
 
-from helpers import shaped_environment, shaped_topology
-from dataclasses import replace
+from __future__ import annotations
+
+import unittest
 import numpy as np
-import pytest
-from src.data import Carbon, Request, Outcome, Job, profile_cost
-from src.environment import SchedulingEnv, virtual_topology, gpu_demand
-from src.evaluate import Heuristic, rollout
 
-T = 86400.0
+from src.environment import SchedulingEnv, virtual_topology
+from tests.helpers import DAY_START, simple_topology, synthetic_carbon, synthetic_job, tiny_env
 
 
-def carbon(value=100, step=300):
-    times = np.arange(0, 10 * 86400, step)
-    return Carbon(times, np.full(len(times), value, dtype=float))
+class TestEnvironment(unittest.TestCase):
+    def test_eq2_virtual_topology_properties(self):
+        top = virtual_topology(capacity_nodes=100, largest_job_gpus=64, count=8, seed=7, gpus_per_node=4)
+        self.assertEqual(len(top["node_counts"]), 8)
+        self.assertEqual(sum(top["node_counts"]), 100)
+        self.assertGreaterEqual(max(top["vc_gpus"]), 64)
+        factors = np.array(top["carbon_multipliers"])
+        self.assertTrue(((factors >= 1.0) & (factors <= 1.2)).all())
 
+    def test_eq3_state_space_exact_dimensions_and_values(self):
+        # 8 VCs -> state dim must be 3 + 8 = 11
+        top = virtual_topology(16, 4, count=8, seed=0, gpus_per_node=2)
+        jobs = [synthetic_job(0, submit=DAY_START + 43200.0, runtime=8640.0, gpus=2)]
+        env = SchedulingEnv(jobs, synthetic_carbon(), 16, DAY_START, topology=top)
+        obs = env.observation()
+        self.assertEqual(obs.shape, (11,))
+        self.assertAlmostEqual(float(obs[0]), 0.5, places=6)  # 12h = 0.5 days
+        self.assertAlmostEqual(float(obs[1]), 2.0, places=6)  # 2 GPUs
+        self.assertAlmostEqual(float(obs[2]), 0.1, places=6)  # 8640s = 0.1 days
+        self.assertTrue(np.allclose(obs[3:], [4.0] * 8))
 
-def job(i, submit=T, nodes=1, runtime=60, power=1000, gpus=1):
-    return Job(
-        Request(i, submit, nodes, nodes * 4, gpus, 600),
-        Outcome(
-            runtime,
-            np.array([0.0, runtime]),
-            np.array([power]),
-            "trace_provisional",
-            submit,
-            submit + runtime,
-            "COMPLETED",
-        ),
-    )
-
-
-def env(jobs, **kwargs):
-    topology = kwargs.pop(
-        "topology",
-        dict(node_counts=[1, 1], carbon_multipliers=[1.0, 1.2], gpus_per_node=1),
-    )
-    # Isolate routing mechanics using current unshaped additive utility.
-    # Full v4 centering/shaping and service protection are checked in test_rewards.
-    topology = {
-        "reward_mode": "additive",
-        "reward_scale": {"carbon_scale_kg": 0.1},
-    } | topology
-    return SchedulingEnv(
-        jobs,
-        kwargs.pop("carbon", carbon()),
-        sum(topology["node_counts"]),
-        T,
-        T + 3600,
-        kwargs.pop("deadline", T + 86400),
-        topology=topology,
-        **kwargs,
-    )
-
-
-def test_arrival_clock_not_minute_and_explicit_node_assignments():
-    e = env(
-        [
-            job(1, submit=T + 17, runtime=60),
-            job(2, submit=T + 29),
-            job(3, submit=T + 77),
+    def test_eq4_capacity_only_mask_allows_queuing_on_busy_vc(self):
+        # VC 0 has 1 GPU, VC 1 has 2 GPUs
+        top = simple_topology(node_counts=(1, 2), carbon_multipliers=(1.0, 1.2), gpus_per_node=1)
+        jobs = [
+            synthetic_job(0, submit=DAY_START, runtime=3600.0, gpus=1),
+            synthetic_job(1, submit=DAY_START + 10.0, runtime=60.0, gpus=1),
+            synthetic_job(2, submit=DAY_START + 20.0, runtime=60.0, gpus=2),
         ]
-    )
-    assert e.time == T + 17
-    e.step(0)
-    assert e.time == T + 29
-    e.step(0)
-    e.step(1)
-    assert e.starts == {1: T + 17, 2: T + 77, 3: T + 77}
-    assert e.assignments[1] == [(0, 0, T + 17, T + 77)]
-    assert e.assignments[3] == [(1, 0, T + 77, T + 137)]
-    assert e.metrics()["decision_steps"] == 3
-    assert e.metrics()["unfinished"] == 0
+        env = SchedulingEnv(jobs, synthetic_carbon(), 3, DAY_START, topology=top)
+        # Job 0 goes to VC 0 -> VC 0 becomes busy for 3600s
+        env.step(0)
+        # Job 1 needs 1 GPU: VC 0 IS STILL LEGAL (busy VCs can queue for carbon deferral!)
+        self.assertEqual(env.mask().tolist(), [True, True])
+        env.step(0)
+        # Job 1 waited 3590s on VC 0!
+        self.assertAlmostEqual(env.waits[1], 3590.0, places=6)
+        self.assertAlmostEqual(env.job_qos[1], 60.0 / 3650.0, places=6)
+        # Job 2 needs 2 GPUs: only VC 1 has enough capacity
+        self.assertEqual(env.mask().tolist(), [False, True])
+        with self.assertRaises(ValueError):
+            env.step(0)
+        _, _, done, _, _ = env.step(1)
+        self.assertTrue(done)
+        self.assertTrue(env.verify_schedule())
 
-
-def test_fifo_no_short_job_backfill_and_exact_completion_boundary():
-    e = env([job(1, runtime=120), job(2, runtime=60), job(3, submit=T + 10, runtime=1)])
-    for _ in range(3):
-        e.step(0)
-    assert e.starts[2] == T + 120 and e.starts[3] == T + 180
-    assert e.ends[3] == T + 181
-    e.verify_assignments()
-
-
-def test_busy_vc_is_valid_route_not_hold_or_idle_only_mask():
-    e = env([job(1), job(2)])
-    e.step(0)
-    assert e.mask().tolist() == [True, True]
-    e.step(0)
-    assert e.starts[2] == T + 60
-    with pytest.raises(ValueError):
-        e.step(0)
-
-
-def test_known_duration_state_excludes_future_power_and_carbon():
-    a = job(1)
-    b = replace(
-        a,
-        outcome=replace(a.outcome, watts=np.array([99999.0])),
-    )
-    e1, e2 = env([a]), env([b])
-    e2.carbon.values[int(T / 300) :] = 9999
-    assert np.array_equal(e1.observation(), e2.observation())
-    assert e1.observation() == pytest.approx([0, 1, 60 / 86400, 1, 1])
-    e3 = env(
-        [
-            replace(
-                a, outcome=replace(a.outcome, runtime=120, edges=np.array([0.0, 120.0]))
-            )
+    def test_staggered_gpu_branches_eq5_and_non_overlap(self):
+        # 1 VC with 2 GPUs
+        top = simple_topology(node_counts=(1, 1), carbon_multipliers=(1.0, 1.0), gpus_per_node=2)
+        jobs = [
+            synthetic_job(0, submit=DAY_START, runtime=120.0, gpus=1),
+            synthetic_job(1, submit=DAY_START, runtime=60.0, gpus=1),
+            synthetic_job(2, submit=DAY_START, runtime=60.0, gpus=2),
         ]
-    )
-    assert e3.observation()[2] == pytest.approx(120 / 86400)
+        env = SchedulingEnv(jobs, synthetic_carbon(), 2, DAY_START, topology=top)
+        env.step(0)  # GPU 0 busy [0, 120]
+        env.step(0)  # GPU 1 busy [0, 60]
+        _, vec_r, done, _, info = env.step(0)  # Job 2 gets GPU 1 at t=60 and GPU 0 at t=120
+        self.assertTrue(done)
+        # Eq. (5): max_wait = 120s, J_T = 120 + 60 = 180s -> R_QoS = 60/180 = 1/3
+        self.assertAlmostEqual(info["wait_seconds"], 120.0, places=6)
+        self.assertAlmostEqual(info["qos"], 1.0 / 3.0, places=6)
+        self.assertAlmostEqual(float(vec_r[1]), 1.0 + 1.0 / 3.0, places=6)
+        self.assertTrue(env.verify_schedule())
 
-
-def test_gpu_branches_eq5_qos_and_power_conservation():
-    topology = dict(node_counts=[1, 1], carbon_multipliers=[1.0, 1.0], gpus_per_node=2)
-    e = env(
-        [job(1, runtime=120), job(2, runtime=60), job(3, runtime=60, gpus=2)],
-        topology=topology,
-    )
-    e.step(0)
-    e.step(0)
-    _, reward, done, truncated, info = e.step(0)
-    assert done and not truncated
-    assert e.assignments[3] == [(0, 1, T + 60, T + 120), (0, 0, T + 120, T + 180)]
-    assert info["qos"] == pytest.approx(1 / 3)
-    assert reward == pytest.approx(info["qos"] - info["carbon_kg"] / 0.1)
-    assert e.metrics()["energy_kwh"] == pytest.approx(240 / 3600)
-    assert e.metrics()["emissions_kg_provisional"] == pytest.approx(240 / 36000)
-
-
-def test_constant_carbon_shift_invariance_and_multiplier():
-    a = env([job(1, runtime=1800)])
-    b = env([job(1, submit=T + 17, runtime=1800)])
-    c = env([job(1, runtime=1800)])
-    a.step(0)
-    b.step(0)
-    c.step(1)
-    assert a.total_kg == pytest.approx(b.total_kg)
-    assert c.total_kg == pytest.approx(a.total_kg * 1.2)
-    assert a.total_energy == c.total_energy
-
-
-def test_varying_carbon_hand_calculation_and_reward_direction():
-    c = carbon()
-    c.values[int(T / 300) + 1] = 300
-    c.prefix = np.r_[0.0, np.cumsum(c.values * c.step)]
-    j = job(1, runtime=600)
-    assert profile_cost(j.outcome, c, T) == pytest.approx((1 / 6, 1 / 30))
-    e = env([j], carbon=c)
-    _, reward, _, _, info = e.step(0)
-    assert info["carbon_grams"] == pytest.approx(100 / 3)
-    assert reward == pytest.approx(1.0 - (1 / 30) / 0.1)
-
-
-def test_deficient_vc_mask_and_invalid_request():
-    topology = dict(node_counts=[1, 2], carbon_multipliers=[1.0, 1.1], gpus_per_node=1)
-    e = env([job(1, nodes=2, gpus=2)], topology=topology)
-    assert e.mask().tolist() == [False, True]
-    with pytest.raises(ValueError):
-        e.step(0)
-    with pytest.raises(ValueError):
-        env([job(1, gpus=2)])
-    with pytest.raises(ValueError):
-        gpu_demand(job(1, gpus=8), 4)
-
-
-def test_gpu_proxies_are_explicit_not_missing_jobs():
-    assert gpu_demand(job(1, nodes=3, gpus=-1)) == (12, "missing_gpu_proxy")
-    assert gpu_demand(job(1, gpus=0)) == (4, "cpu_only_proxy")
-
-
-def test_complete_tail_or_reject_no_partial_savings():
-    e = env([job(1, runtime=2 * 86400)])
-    _, _, done, truncated, _ = e.step(0)
-    assert truncated and not done and e.total_kg == 0
-    with pytest.raises(ValueError):
-        e.metrics()
-    e = env([job(1)])
-    with pytest.raises(ValueError):
-        e.metrics()
-
-
-def test_compact_checkpoint_equivalence_and_legacy_rejection():
-    jobs = [job(1, runtime=120), job(2, submit=T + 17), job(3, submit=T + 23)]
-    a, b = env(jobs), env(jobs)
-    a.step(0)
-    state = a.state_dict()
-    assert "jobs" not in state["state"] and "carbon" not in state["state"]
-    b.load_state_dict(state)
-    assert np.array_equal(a.observation(), b.observation())
-    for action in (0, 1):
-        assert a.step(action)[1:4] == b.step(action)[1:4]
-    assert a.metrics() == b.metrics()
-    with pytest.raises(ValueError):
-        b.load_state_dict({"cursor": 0})
-
-
-def test_shared_warm_nodes_reserved_once_and_energy_partial_interval():
-    a = job(10, submit=T - 120, runtime=180)
-    b = job(11, submit=T - 120, runtime=240)
-    e = env([job(1)], warm_jobs=[a, b], warm_bindings={10: [55], 11: [55]})
-    assert e.warm_reserved == 1
-    assert e.observation().tolist()[-2:] == [0, 1]
-    e.step(0)
-    assert e.starts[1] == T + 120
-    assert e.warm_energy == pytest.approx((60 + 120) / 3600)
-    e.verify_assignments()
-
-
-def test_topology_eight_vcs_preserves_m100_capacity_and_seed():
-    a = virtual_topology(973, 256)
-    assert len(a["node_counts"]) == 8 and sum(a["node_counts"]) == 973
-    assert max(a["node_counts"]) == 256
-    assert a == virtual_topology(973, 256)
-    assert all(1 <= x <= 1.2 for x in a["carbon_multipliers"])
-
-
-def test_randomized_resource_sweep_and_full_energy_accounting():
-    rng = np.random.default_rng(123)
-    jobs = [
-        job(
-            i,
-            submit=T + int(rng.integers(0, 3600)),
-            runtime=int(rng.integers(1, 300)),
-            gpus=int(rng.integers(1, 5)),
+    def test_warm_jobs_occupy_initial_gpus(self):
+        top = simple_topology(node_counts=(1, 1), carbon_multipliers=(1.0, 1.1), gpus_per_node=2)
+        warm = synthetic_job(99, submit=DAY_START - 300.0, runtime=600.0, gpus=2, nodes=1)
+        # Running from DAY_START - 300 to DAY_START + 300 on node 0 (VC 0)
+        jobs = [synthetic_job(0, submit=DAY_START, runtime=600.0, gpus=1)]
+        env = SchedulingEnv(
+            jobs,
+            synthetic_carbon(),
+            2,
+            DAY_START,
+            topology=top,
+            warm_jobs=[warm],
+            warm_bindings={99: [0]},
         )
-        for i in range(200)
-    ]
-    topology = dict(node_counts=[1, 1], carbon_multipliers=[1.0, 1.2], gpus_per_node=4)
-    e = env(jobs, topology=topology)
-    metrics = rollout(e, Heuristic("round_robin"))
-    assert metrics["completed"] == len(jobs) == metrics["decision_steps"]
-    assert metrics["energy_kwh"] == pytest.approx(
-        sum(j.outcome.runtime for j in jobs) / 3600
-    )
-    e.assignments[0] = []
-    with pytest.raises(ValueError):
-        e.verify_assignments()
+        obs = env.observation()
+        # VC 0 has 0 idle GPUs (warm node 0 busy until +300), VC 1 has 2 idle GPUs
+        self.assertEqual(obs[3:].tolist(), [0.0, 2.0])
+        _, _, done, _, info = env.step(0)
+        self.assertTrue(done)
+        self.assertAlmostEqual(info["wait_seconds"], 300.0, places=6)
+        m = env.metrics()
+        self.assertGreater(m["warm_carbon_kg"], 0.0)
+        self.assertEqual(m["completed"], 1)
+
+    def test_schedule_records_and_36h_gpu_profile(self):
+        env = tiny_env()
+        for a in (0, 1, 0):
+            env.step(a)
+        records = env.schedule_records()
+        self.assertEqual(len(records), 3)
+        profile = env.running_gpu_profile(hours=36.0, bin_minutes=30)
+        self.assertEqual(len(profile["hours"]), 72)
+        self.assertGreater(profile["running_gpus"][0], 0.0)
+
+    def test_state_dict_roundtrip(self):
+        env1 = tiny_env()
+        env2 = tiny_env()
+        env1.step(0)
+        snap = env1.state_dict()
+        env2.load_state_dict(snap)
+        r1 = env1.step(1)[1]
+        r2 = env2.step(1)[1]
+        self.assertTrue(np.allclose(r1, r2))
+        env1.step(0)
+        env2.step(0)
+        self.assertEqual(env1.metrics(), env2.metrics())
 
 
-def test_staggered_branches_cross_carbon_bins_hand_calculation():
-    c = carbon()
-    c.values[int(T / 300) + 1] = 200.0
-    c.values[int(T / 300) + 2] = 400.0
-    c.prefix = np.r_[0.0, np.cumsum(c.values * c.step)]
-    topology = dict(node_counts=[1, 1], carbon_multipliers=[1.0, 1.0], gpus_per_node=2)
-    e = env(
-        [job(1, runtime=600), job(2, runtime=300), job(3, runtime=300, gpus=2)],
-        carbon=c,
-        topology=topology,
-    )
-    e.step(0)
-    e.step(0)
-    _, _, _, _, info = e.step(0)
-    assert info["qos"] == pytest.approx(1 / 3)
-    assert info["carbon_kg"] == pytest.approx(0.025)
-    assert e.job_energy[3] == pytest.approx(1 / 12)
-
-
-def test_nonfinite_power_and_gpu_rejected_before_simulation():
-    with pytest.raises(ValueError):
-        env([job(1, power=float("nan"))])
-    with pytest.raises(ValueError):
-        env([job(1, gpus=float("nan"))])
-    with pytest.raises(ValueError):
-        env(
-            [job(1)],
-            warm_jobs=[job(2, submit=T - 120, runtime=180, power=float("nan"))],
-        )
-
-
-def test_eight_vc_observation_blocks_match_the_documented_indices_and_units():
-    """Check actual values, not only that the current vector has 28 elements."""
-    simulator = shaped_environment(
-        top=shaped_topology()
-        | {"node_counts": [1] * 8, "carbon_multipliers": [1.0] * 8}
-    )
-    before = simulator.observation()
-    np.testing.assert_allclose(before[:3], [0.0, 1.0, 120.0 / 86400.0])
-    np.testing.assert_array_equal(before[3:11], np.ones(8))
-    np.testing.assert_array_equal(before[11:19], np.zeros(8))
-    assert before[19] == 100.0
-    np.testing.assert_array_equal(before[20:28], np.zeros(8))
-
-    simulator.step(0)
-    after = simulator.observation()
-    np.testing.assert_allclose(after[:3], [1.0 / 86400.0, 1.0, 60.0 / 86400.0])
-    np.testing.assert_array_equal(after[3:11], [0.0] + [1.0] * 7)
-    np.testing.assert_allclose(after[11:19] * 86400.0, [119.0] + [0.0] * 7, atol=1e-5)
-    np.testing.assert_allclose(after[20:28] * 86400.0, [119.0] + [0.0] * 7, atol=1e-5)
-    expected_scales = [1.0, 1.0, 1 / 24] + [1.0] * 8
-    expected_scales += [1 / 24] * 8 + [1000.0] + [1 / 24] * 8
-    np.testing.assert_array_equal(simulator.observation_scale(), expected_scales)
+if __name__ == "__main__":
+    unittest.main()

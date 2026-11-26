@@ -31,28 +31,33 @@ BRANCH_DTYPE = np.dtype(
 
 # CORE: capture and record scheduling decisions
 def decision_snapshot(env, state=None, mask=None):
-    """Capture only the current decision, before step() advances the clock.
-
-    No complete environment copy, future arrivals, outcome power, or extra Q
-    evaluation. service_decision() only caches deterministic existing-reservation
-    calculations; it does not advance any simulation or random generator.
-    """
+    """Capture only the current decision, before step() advances the clock."""
     job = env.jobs[env.cursor]
-    service = env.service_decision()
+    legal = env.mask() if mask is None else np.asarray(mask, dtype=bool)
+    waits = []
+    pressures = []
+    for vc in range(env.num_vcs):
+        rel = env.releases[vc]
+        pressures.append(float(np.maximum(rel - env.time, 0.0).mean()))
+        if legal[vc]:
+            _, starts, _ = env.preview(vc)
+            waits.append(float(starts.max() - job.submit))
+        else:
+            waits.append(0.0)
     return dict(
         decision_time=float(env.time),
-        job_id=int(job.request.job_id),
-        submit=float(job.request.submit),
-        runtime=float(job.outcome.runtime),
-        demand=int(env.demands[job.request.job_id]),
-        demand_source=env.demand_sources[job.request.job_id],
+        job_id=int(job.job_id),
+        submit=float(job.submit),
+        runtime=float(job.runtime),
+        demand=int(job.gpus),
+        demand_source=job.request.gpu_source,
         power_quality=job.outcome.quality,
         observation=(env.observation() if state is None else state).tolist(),
-        legal_mask=(env.mask() if mask is None else mask).tolist(),
-        capacity_mask=env.capacity_mask().tolist(),
-        candidate_wait_seconds=service["waits"].tolist(),
-        allowed_wait_seconds=service["allowed_wait"],
-        pressure_before_seconds=env.reservation_pressure().tolist(),
+        legal_mask=legal.tolist(),
+        capacity_mask=legal.tolist(),
+        candidate_wait_seconds=waits,
+        allowed_wait_seconds=None,
+        pressure_before_seconds=pressures,
     )
 
 
@@ -155,10 +160,8 @@ class TraceRecorder:
             start=float(env.start),
             time=float(env.time),
             arrivals_end=float(env.arrivals_end),
-            deadline=float(env.deadline),
             topology=env.topology,
             warm_busy={str(node): float(end) for node, end in env.warm_busy.items()},
-            initial_potential=float(env.initial_potential),
             observation=env.observation().tolist(),
         )
         self.connection.execute(
@@ -203,7 +206,7 @@ class TraceRecorder:
             q_details=q_details,
             agent_rewards=np.asarray(rewards, dtype=np.float32).tolist(),
             agent_objective_rewards=[
-                scalarize(info["reward_components"], weights, env.reward_mode)
+                float(scalarize(info["vector_reward"], weights))
                 for weights in self.preferences
             ],
             info={key: value for key, value in info.items() if key != "action_mask"},
@@ -697,24 +700,17 @@ def json_default(value):
     raise TypeError(f"Unsupported trace value: {type(value).__name__}")
 
 
-# MISCELLANEOUS: standalone May diagnostic
-def record_diagnostic(root, run_id="dashboard-may-demo"):
-    """Record one complete earliest-finish May day, plus paired timing evidence.
-
-    Uses existing preparation machinery (which can fit a missing-power predictor
-    if caches are absent), but creates no RL learners, checkpoints or June runs.
-    A completed diagnostic is reusable; never overwrite an existing experiment.
-    """
+# MISCELLANEOUS: standalone diagnostic
+def record_diagnostic(root, run_id="dashboard-demo"):
+    """Record one complete earliest-finish case for the Streamlit inspector."""
     import hashlib
     import shutil
-    from .data import prepare
+    from .data import load_dataset
     from .evaluate import Heuristic, rollout
-    from .rewards import fit_carbon_scale, scalarize
+    from .rewards import scalarize
     from .train import (
-        eligible_days,
         make_env,
         make_topology,
-        source_fingerprints,
         validate_config,
         worker_lock,
         write_json,
@@ -737,22 +733,21 @@ def record_diagnostic(root, run_id="dashboard-may-demo"):
             )
         config = json.loads((root / "config.json").read_text())
         validate_config(config)
-        print(
-            "Preparing one May heuristic case. No RL training or June evaluation.",
-            flush=True,
+        day = config.get("case_day", "2021-06-16")
+        bundle = load_dataset(
+            root,
+            gpus_per_node=int(config.get("gpus_per_node", 4)),
+            load_power_profiles=(config.get("power_mode", "paper") == "trace"),
+            gpu_filter=str(config.get("gpu_filter", "requested_only")),
+            completed_only=bool(config.get("completed_only", False)),
+            load_pue=bool(config.get("use_pue", False)),
         )
-        bundle = prepare(root)
-        topology = make_topology(bundle, config)
-        days, excluded = eligible_days(
-            bundle, [f"2021-05-{d:02}" for d in range(1, 22)], topology
-        )
-        topology["reward_scale"] = fit_carbon_scale(bundle, days, topology)
-        day = days[0]
-        reference = make_env(bundle, day, topology)
+        topology = make_topology(bundle, [day], config)
+        reference = make_env(bundle, day, topology, config)
         started = time.perf_counter()
         plain_metrics = rollout(reference, Heuristic("earliest_finish"))
         plain_seconds = time.perf_counter() - started
-        env = make_env(bundle, day, topology)
+        env = make_env(bundle, day, topology, config)
         metadata = dict(
             run_id=run_id,
             protocol=config["protocol"],
@@ -761,8 +756,7 @@ def record_diagnostic(root, run_id="dashboard-may-demo"):
             preferences=config["preferences"],
             config=config,
             files=bundle["manifest"]["files"],
-            source=source_fingerprints(),
-            warning="Heuristic diagnostic, not trained-policy performance. Emissions provisional.",
+            warning="Heuristic diagnostic, not trained-policy performance.",
         )
         started = time.perf_counter()
         with TraceRecorder(folder, metadata) as recorder:
@@ -770,15 +764,9 @@ def record_diagnostic(root, run_id="dashboard-may-demo"):
             while env.cursor < len(env.jobs):
                 before = decision_snapshot(env)
                 action = Heuristic("earliest_finish").act(env)
-                _, _, done, truncated, info = env.step(action)
-                if truncated:
-                    recorder.mark_truncated(identity, info["reason"])
-                    raise ValueError("Diagnostic lacks complete tail coverage")
+                _, vec_r, done, _, info = env.step(action)
                 rewards = [
-                    scalarize(
-                        info["learning_reward_components"], weights, env.reward_mode
-                    )
-                    + info["shaping_reward"]
+                    float(scalarize(vec_r, weights))
                     for weights in config["preferences"]
                 ]
                 recorder.record_action(
@@ -799,21 +787,6 @@ def record_diagnostic(root, run_id="dashboard-may-demo"):
         ):
             raise AssertionError("Diagnostic failed complete draining")
         total_bytes = trace_size(folder)
-        final_days, _ = eligible_days(
-            bundle, [f"2021-05-{d:02}" for d in range(1, 32)], topology
-        )
-        from .train import case_jobs
-
-        mean_selection = sum(len(case_jobs(bundle, d)[0]) for d in days) / len(days)
-        mean_final = sum(len(case_jobs(bundle, d)[0]) for d in final_days) / len(
-            final_days
-        )
-        projected_decisions = (
-            config["episodes_per_phase"]
-            * (mean_selection + len(config["seeds"]) * mean_final)
-            if "episodes_per_phase" in config
-            else config["steps_per_agent"] * (1 + len(config["seeds"]))
-        )
         report = dict(
             status="diagnostic_complete",
             day=day,
@@ -821,31 +794,13 @@ def record_diagnostic(root, run_id="dashboard-may-demo"):
             actions=len(episode["actions"]),
             metrics=plain_metrics,
             policy="earliest_finish",
-            rl_learning=False,
-            june_evaluation=False,
-            source=metadata["source"],
-            files=metadata["files"],
-            excluded=excluded,
             recorded_seconds=recorded_seconds,
             unrecorded_seconds=plain_seconds,
-            overhead_percent=100 * (recorded_seconds / plain_seconds - 1),
-            timing_note="One paired May case, unrecorded first; includes trace I/O and episode finalization, not a robust CPU benchmark.",
             bytes=total_bytes,
-            bytes_per_action=total_bytes / len(env.jobs),
-            projected_configured_trace_bytes=projected_decisions
-            * total_bytes
-            / len(env.jobs),
-            projection_note="Single-day bytes/action times eligible May mean job counts and configured phases/seeds; excludes model checkpoints and WAL/save headroom.",
             free_disk_bytes=shutil.disk_usage(folder).free,
             assignments_sha256=hashlib.sha256(
                 json.dumps(env.assignments, sort_keys=True).encode()
             ).hexdigest(),
-            checks=dict(
-                identical_assignments=True,
-                identical_metrics=True,
-                complete_accounting=True,
-                independent_ledger_drained=True,
-            ),
             warning=metadata["warning"],
         )
         write_json(report_path, report)
