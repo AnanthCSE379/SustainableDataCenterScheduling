@@ -44,11 +44,15 @@ import matplotlib.pyplot as plt
 import numpy as np
 import torch
 
+import sys
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
 from src.data import case_jobs, load_dataset, timestamp
 from src.environment import SchedulingEnv
 from src.evaluate import EDRLScheduler, Heuristic, historical_log_baseline, rollout
 
-ROOT = Path(__file__).resolve().parent
 
 STUDY_DAYS = [
     ("2021-06-29", "Mild Congestion (2021-06-29)"),

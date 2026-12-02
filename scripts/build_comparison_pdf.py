@@ -17,6 +17,8 @@ from __future__ import annotations
 import csv
 import json
 from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
 import textwrap
 
 import matplotlib
@@ -27,7 +29,6 @@ import matplotlib.image as mpimg
 import matplotlib.lines as mlines
 import matplotlib.pyplot as plt
 
-ROOT = Path(__file__).resolve().parent
 ANALYSIS_DIR = ROOT / "results/broader_analysis"
 PLOTS_DIR = ANALYSIS_DIR / "plots"
 PAPER_FIGS_DIR = ROOT / "results/paper_figures"

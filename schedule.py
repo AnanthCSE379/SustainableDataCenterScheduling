@@ -211,6 +211,10 @@ def main():
             gpu_power_watts=gpu_power_watts,
             power_mode=power_mode,
             state_mode=state_mode,
+            reward_mode=str(cfg.get("reward_mode", "paper")),
+            defer_horizons=tuple(float(h) for h in cfg.get("defer_horizons", ())),
+            max_total_defer=float(cfg.get("max_total_defer", 21600.0)),
+            min_defer_runtime=float(cfg.get("min_defer_runtime", 3600.0)),
             pue=bundle.get("pue") if cfg.get("use_pue", False) else None,
         )
 

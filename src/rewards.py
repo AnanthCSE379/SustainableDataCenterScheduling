@@ -53,6 +53,34 @@ def scaled_carbon_reward(r_ce: float) -> float:
     return float(1.0 / (1.0 + math.log(math.e + r_ce)))
 
 
+def relative_carbon_reward(r_ce: float, ref_ce: float) -> float:
+    """Same-scale relative carbon saving vs. immediate average-VC execution.
+
+    Returns 1 - r_ce / max(ref_ce, 1e-9), clipped to [-1.0, 1.0]:
+    - 0.0: equal to immediate execution on an average VC
+    - > 0: fraction of carbon saved (e.g., +0.15 for a 15% CO2 reduction)
+    - < 0: fraction of extra carbon emitted
+    """
+    if not np.isfinite(r_ce) or r_ce < 0.0:
+        raise ValueError(f"R_i^CE must be finite and >= 0, got {r_ce}")
+    if not np.isfinite(ref_ce) or ref_ce < 0.0:
+        raise ValueError(f"ref_ce must be finite and >= 0, got {ref_ce}")
+    if ref_ce <= 1e-9:
+        return 0.0
+    val = 1.0 - float(r_ce) / float(ref_ce)
+    return float(max(-1.0, min(1.0, val)))
+
+
+def additive_reward_vector(r_ce: float, ref_ce: float, r_qos: float) -> np.ndarray:
+    """Same-scale reward vector [r_CE_rel, R_i^{QoS}] for additive scalarization."""
+    if not (0.0 <= r_qos <= 1.0 + 1e-12):
+        raise ValueError(f"R_i^QoS must be in [0, 1], got {r_qos}")
+    return np.array(
+        [relative_carbon_reward(r_ce, ref_ce), float(min(1.0, max(0.0, r_qos)))],
+        dtype=np.float64,
+    )
+
+
 def reward_vector(r_ce: float, r_qos: float) -> np.ndarray:
     """Eq. (13): return [G(R_i^{CE}), F(R_i^{QoS})] as float64[2]."""
     return np.array(
@@ -61,9 +89,14 @@ def reward_vector(r_ce: float, r_qos: float) -> np.ndarray:
 
 
 def scalarize(
-    vector_rewards: np.ndarray, preference: tuple[float, float] | np.ndarray
+    vector_rewards: np.ndarray,
+    preference: tuple[float, float] | np.ndarray,
+    reward_mode: str = "paper",
 ) -> np.ndarray | float:
-    """Eq. (14): P_{i,n} = prod_m R_{i,m}^{lambda_{m,n}}.
+    """Scalarize 2-objective vector reward(s).
+
+    - reward_mode='paper' (Eq. 14): P_{i,n} = prod_m R_{i,m}^{lambda_{m,n}}
+    - reward_mode='additive_relative': P_{i,n} = sum_m lambda_{m,n} * R_{i,m}
 
     Accepts either a single vector reward of shape (2,) or a batch of shape (B, 2).
     """
@@ -71,6 +104,20 @@ def scalarize(
     lam = np.asarray(preference, dtype=np.float64)
     if lam.shape != (2,) or not np.isfinite(lam).all() or (lam < 0).any():
         raise ValueError(f"invalid preference vector: {preference}")
+    if reward_mode not in ("paper", "additive_relative"):
+        raise ValueError(f"unknown reward_mode: {reward_mode!r}")
+
+    if reward_mode == "additive_relative":
+        if r.ndim == 1:
+            if r.shape != (2,) or not np.isfinite(r).all():
+                raise ValueError(f"invalid reward vector: {vector_rewards}")
+            return float(np.dot(r, lam))
+        if r.ndim == 2 and r.shape[1] == 2:
+            if not np.isfinite(r).all():
+                raise ValueError("invalid batch reward vectors")
+            return np.sum(r * lam[None, :], axis=1)
+        raise ValueError(f"expected shape (2,) or (B, 2), got {r.shape}")
+
     if r.ndim == 1:
         if r.shape != (2,) or not np.isfinite(r).all() or (r <= 0).any():
             raise ValueError(f"invalid reward vector: {vector_rewards}")

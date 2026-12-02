@@ -16,12 +16,14 @@ Scheduling Method for Data Centers Based on Ensemble Reinforcement Learning"
 
 from __future__ import annotations
 
+import bisect
 import copy
 import numpy as np
 
 from .data import Carbon, Job, PUESeries, gpu_branch_cost, profile_cost
 from .rewards import (
     actual_running_time,
+    additive_reward_vector,
     qos_reward,
     reward_vector,
     scaled_carbon_reward,
@@ -109,6 +111,10 @@ class SchedulingEnv:
         gpu_power_watts: float = 600.0,
         power_mode: str = "paper",
         state_mode: str = "paper",
+        reward_mode: str = "paper",
+        defer_horizons: tuple[float, ...] | list[float] = (),
+        max_total_defer: float = 21600.0,
+        min_defer_runtime: float = 3600.0,
         allow_carbon_wrap: bool = True,
         pue: PUESeries | None = None,
     ):
@@ -127,15 +133,30 @@ class SchedulingEnv:
         self.gpu_power_watts = float(gpu_power_watts)
         self.power_mode = str(power_mode)
         self.state_mode = str(state_mode)
+        self.reward_mode = str(reward_mode)
+        self.defer_horizons = tuple(float(h) for h in defer_horizons)
+        self.max_total_defer = float(max_total_defer)
+        self.min_defer_runtime = float(min_defer_runtime)
         self.allow_carbon_wrap = bool(allow_carbon_wrap)
         self.pue = pue
 
         if self.power_mode not in ("paper", "trace"):
             raise ValueError(f"unknown power_mode: {self.power_mode}")
-        if self.state_mode not in ("paper", "paper_ci"):
+        if self.state_mode not in ("paper", "paper_ci", "paper_ci_forecast", "paper_ci_window_forecast"):
             raise ValueError(f"unknown state_mode: {self.state_mode}")
+        if self.reward_mode not in ("paper", "additive_relative"):
+            raise ValueError(f"unknown reward_mode: {self.reward_mode}")
         if self.gpu_power_watts <= 0 or not np.isfinite(self.gpu_power_watts):
             raise ValueError("gpu_power_watts must be positive and finite")
+        if any(not np.isfinite(h) or h <= 0 for h in self.defer_horizons):
+            raise ValueError("defer_horizons must contain positive finite seconds")
+        if self.max_total_defer < 0 or not np.isfinite(self.max_total_defer):
+            raise ValueError("max_total_defer must be finite and >= 0")
+        self._forecast_horizons = (
+            self.defer_horizons
+            if self.defer_horizons
+            else (900.0, 3600.0, 10800.0, 21600.0)
+        )
 
         self.topology = copy.deepcopy(
             topology
@@ -185,10 +206,85 @@ class SchedulingEnv:
         ]
 
         # Precompute initial warm-job occupancy & emissions (identical across resets!)
+        self.avg_vc_factor = float(
+            np.sum(self.vc_capacities * self.factors) / max(float(np.sum(self.vc_capacities)), 1.0)
+        )
+        self._ref_carbon_g = self._build_ref_carbon_g()
+        self._window_forecast = self._build_window_forecast_table()
         self._initial_releases, self._warm_busy, self._warm_energy_kwh, self._warm_carbon_kg = (
             self._build_warm_state()
         )
         self.reset()
+
+    def _build_window_forecast_table(self) -> np.ndarray | None:
+        """Precompute per-job [mean_ci_now, delta_win_h0, ...] for paper_ci_window_forecast."""
+        if self.state_mode != "paper_ci_window_forecast":
+            return None
+        n = len(self.jobs)
+        starts = np.array([j.request.submit for j in self.jobs], dtype=np.float64)
+        runtimes = np.array([j.runtime for j in self.jobs], dtype=np.float64)
+        hours = runtimes / 3600.0
+        base_mean = (
+            self.carbon.integrate_hours(
+                starts, starts + runtimes, allow_wrap=self.allow_carbon_wrap
+            )
+            / hours
+        )
+        denom = np.maximum(base_mean, 1.0)
+        out = np.empty((n, 1 + len(self._forecast_horizons)), dtype=np.float32)
+        out[:, 0] = base_mean.astype(np.float32)
+        for idx, h in enumerate(self._forecast_horizons):
+            fut_mean = (
+                self.carbon.integrate_hours(
+                    starts + h, starts + h + runtimes, allow_wrap=self.allow_carbon_wrap
+                )
+                / hours
+            )
+            out[:, 1 + idx] = ((fut_mean - base_mean) / denom).astype(np.float32)
+        return out
+
+    def _build_ref_carbon_g(self) -> np.ndarray | None:
+        """Precompute immediate average-VC CO2 (g) per job for additive_relative rewards."""
+        if self.reward_mode != "additive_relative":
+            return None
+        n = len(self.jobs)
+        if self.power_mode == "paper":
+            ref_starts = np.array([j.request.submit for j in self.jobs], dtype=np.float64)
+            ref_ends = ref_starts + np.array([j.runtime for j in self.jobs], dtype=np.float64)
+            gpus = np.array([j.gpus for j in self.jobs], dtype=np.float64)
+            ci_hours = self.carbon.integrate_hours(
+                ref_starts, ref_ends, allow_wrap=self.allow_carbon_wrap
+            )
+            pue_mult = (
+                self.pue.mean_over(ref_starts, ref_ends) if self.pue is not None else 1.0
+            )
+            kw_per_gpu = self.gpu_power_watts / 1000.0
+            return ci_hours * pue_mult * kw_per_gpu * gpus * self.avg_vc_factor
+
+        out_arr = np.empty(n, dtype=np.float64)
+        for idx, job in enumerate(self.jobs):
+            req, out = job.request, job.outcome
+            if out.edges is not None and out.watts is not None:
+                _, base_kg = profile_cost(
+                    out,
+                    self.carbon,
+                    float(req.submit),
+                    allow_wrap=self.allow_carbon_wrap,
+                    pue=self.pue,
+                )
+                out_arr[idx] = base_kg * 1000.0 * self.avg_vc_factor
+            else:
+                st = np.full(job.gpus, req.submit, dtype=np.float64)
+                _, base_g = gpu_branch_cost(
+                    st,
+                    st + job.runtime,
+                    self.carbon,
+                    self.gpu_power_watts,
+                    allow_wrap=self.allow_carbon_wrap,
+                    pue=self.pue,
+                )
+                out_arr[idx] = base_g * self.avg_vc_factor
+        return out_arr
 
     def _build_warm_state(self):
         node_ends: dict[int, float] = {}
@@ -260,10 +356,16 @@ class SchedulingEnv:
 
     def reset(self) -> np.ndarray:
         """Reset cluster GPUs to pre-day warm occupancy and return initial state S_0."""
+        self.defer_counts: dict[int, int] = {}
+        self.total_defer_actions = 0
         self.cursor = 0
         self.steps = 0
-        self.time = self.jobs[0].request.submit
+        self.time = float(self.jobs[0].request.submit)
         self.releases = [arr.copy() for arr in self._initial_releases]
+        # Sparse per-slot sorted interval bookings [(start, end), ...] for slots with future gaps
+        self.slot_bookings: list[dict[int, list[tuple[float, float]]]] = [
+            {} for _ in range(self.num_vcs)
+        ]
         self.warm_busy = dict(self._warm_busy)
         self.warm_energy_kwh = self._warm_energy_kwh
         self.warm_carbon_kg = self._warm_carbon_kg
@@ -281,12 +383,18 @@ class SchedulingEnv:
 
         self.cohort_energy_kwh = 0.0
         self.cohort_carbon_g = 0.0
-        self.action_counts = np.zeros(self.num_vcs, dtype=np.int64)
+        self.action_counts = np.zeros(self.action_dim, dtype=np.int64)
         self.carbon_extrapolated = False
         return self.observation()
 
     @property
+    def action_dim(self) -> int:
+        return self.num_vcs + len(self.defer_horizons)
+
+    @property
     def state_dim(self) -> int:
+        if self.state_mode in ("paper_ci_forecast", "paper_ci_window_forecast"):
+            return (3 + self.num_vcs) + 1 + len(self._forecast_horizons)
         return (3 + self.num_vcs) + (1 if self.state_mode == "paper_ci" else 0)
 
     def observation_scale(self) -> tuple[float, ...]:
@@ -297,85 +405,280 @@ class SchedulingEnv:
             1.0,  # J_i^{L} in days
             *[float(c) for c in self.vc_capacities],  # N_t^{VC_j}
         ]
-        if self.state_mode == "paper_ci":
+        if self.state_mode in ("paper_ci", "paper_ci_forecast", "paper_ci_window_forecast"):
             scales.append(500.0)
+        if self.state_mode in ("paper_ci_forecast", "paper_ci_window_forecast"):
+            scales.extend([0.25] * len(self._forecast_horizons))  # relative CI deltas
         return tuple(scales)
 
+    def _idle_gpus_per_vc(self, now: float) -> list[float]:
+        """Count GPUs idle right now on each VC (future deferred reservations do not count as busy)."""
+        idle_counts: list[float] = []
+        for vc in range(self.num_vcs):
+            rel = self.releases[vc]
+            cnt = int(np.count_nonzero(rel <= now))
+            bookings = self.slot_bookings[vc]
+            if bookings:
+                for s, ivs in bookings.items():
+                    if rel[s] > now:
+                        # Slot has a future booking; idle now iff no interval covers `now`
+                        if not any(iv_s <= now < iv_e for iv_s, iv_e in ivs):
+                            cnt += 1
+            idle_counts.append(float(cnt))
+        return idle_counts
+
     def observation(self) -> np.ndarray:
-        """Eq. (3): S_i = [J_i^{at}, J_i^{gpu}, J_i^{L}, N_t^{VC_1}, ..., N_t^{VC_J}]."""
+        """Build state vector (paper, paper_ci, paper_ci_forecast, or paper_ci_window_forecast)."""
         if self.cursor >= len(self.jobs):
             return np.zeros(self.state_dim, dtype=np.float32)
         job = self.jobs[self.cursor]
         now = self.time
-        idle = [float(np.count_nonzero(rel <= now)) for rel in self.releases]
+        idle = self._idle_gpus_per_vc(now)
         vec = [
             (job.request.submit - self.start) / 86400.0,
             float(job.gpus),
             job.runtime / 86400.0,
             *idle,
         ]
-        if self.state_mode == "paper_ci":
-            vec.append(self.carbon.at(now, allow_wrap=self.allow_carbon_wrap))
+        if self.state_mode in ("paper_ci", "paper_ci_forecast"):
+            ci_now = self.carbon.at(now, allow_wrap=self.allow_carbon_wrap)
+            vec.append(ci_now)
+            if self.state_mode == "paper_ci_forecast":
+                denom = max(ci_now, 1.0)
+                for h in self._forecast_horizons:
+                    ci_fut = self.carbon.at(now + h, allow_wrap=self.allow_carbon_wrap)
+                    vec.append((ci_fut - ci_now) / denom)
+        elif self.state_mode == "paper_ci_window_forecast":
+            if (
+                self._window_forecast is not None
+                and abs(now - job.request.submit) <= 1e-6
+            ):
+                vec.extend(self._window_forecast[self.cursor].tolist())
+            else:
+                hours = job.runtime / 3600.0
+                base_mean = (
+                    float(
+                        self.carbon.integrate_hours(
+                            now, now + job.runtime, allow_wrap=self.allow_carbon_wrap
+                        )
+                    )
+                    / hours
+                )
+                denom = max(base_mean, 1.0)
+                vec.append(base_mean)
+                for h in self._forecast_horizons:
+                    fut_mean = (
+                        float(
+                            self.carbon.integrate_hours(
+                                now + h,
+                                now + h + job.runtime,
+                                allow_wrap=self.allow_carbon_wrap,
+                            )
+                        )
+                        / hours
+                    )
+                    vec.append((fut_mean - base_mean) / denom)
         return np.asarray(vec, dtype=np.float32)
 
     def mask(self) -> np.ndarray:
-        """Capacity-feasibility action mask bool[J] (Eq. 4).
+        """Feasibility action mask bool[action_dim].
 
-        Busy VCs remain legal so the agent can queue jobs for lower carbon intensity.
+        Slots 0..num_vcs-1: capacity-feasible VCs (busy VCs remain legal).
+        Slots num_vcs..action_dim-1: single-step DEFER horizons legal when
+        job.runtime >= min_defer_runtime and h <= max_total_defer.
         """
         if self.cursor >= len(self.jobs):
-            return np.zeros(self.num_vcs, dtype=bool)
-        demand = self.jobs[self.cursor].gpus
-        return self.vc_capacities >= demand
+            return np.zeros(self.action_dim, dtype=bool)
+        job = self.jobs[self.cursor]
+        vc_mask = self.vc_capacities >= job.gpus
+        if not self.defer_horizons:
+            return vc_mask
+
+        can_defer_job = job.runtime >= self.min_defer_runtime
+        defer_mask = np.array(
+            [
+                bool(can_defer_job and (h <= self.max_total_defer + 1e-6))
+                for h in self.defer_horizons
+            ],
+            dtype=bool,
+        )
+        return np.concatenate([vc_mask, defer_mask])
+
+    @staticmethod
+    def _earliest_gap_start(
+        ivs: list[tuple[float, float]], earliest_allowed: float, runtime: float
+    ) -> float:
+        """Find earliest start >= earliest_allowed fitting [cand, cand + runtime] without overlap."""
+        cand = earliest_allowed
+        for iv_s, iv_e in ivs:
+            if iv_e <= cand:
+                continue
+            if cand + runtime <= iv_s:
+                break
+            if iv_e > cand:
+                cand = iv_e
+        return cand
+
+    def _preview_vc(
+        self, vc: int, earliest_allowed: float
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Return (chosen_slots, branch_starts, branch_ends) on `vc` for start >= earliest_allowed."""
+        job = self.jobs[self.cursor]
+        demand = job.gpus
+        runtime = job.runtime
+        rel = self.releases[vc]
+        bookings = self.slot_bookings[vc]
+
+        if not bookings:
+            if demand == 1:
+                chosen = np.array([int(np.argmin(rel))], dtype=np.int64)
+            else:
+                # Stable mergesort preserves exact (release_time, slot_index) FIFO order
+                chosen = np.argsort(rel, kind="mergesort")[:demand]
+            starts = np.maximum(earliest_allowed, rel[chosen])
+            return chosen, starts, starts + runtime
+
+        starts_all = np.maximum(earliest_allowed, rel)
+        for s, ivs in bookings.items():
+            starts_all[s] = self._earliest_gap_start(ivs, earliest_allowed, runtime)
+        if demand == 1:
+            chosen = np.array([int(np.argmin(starts_all))], dtype=np.int64)
+        else:
+            chosen = np.argsort(starts_all, kind="mergesort")[:demand]
+        starts = starts_all[chosen]
+        return chosen, starts, starts + runtime
 
     def preview(self, action: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Return (chosen_slots, branch_starts, branch_ends) without mutating state."""
+        """Return (chosen_slots, branch_starts, branch_ends) for a VC action without mutating state."""
         action = int(action)
         if not (0 <= action < self.num_vcs) or not self.mask()[action]:
             raise ValueError(
-                f"illegal action {action} for job {self.jobs[self.cursor].job_id} "
+                f"illegal VC action {action} for job {self.jobs[self.cursor].job_id} "
                 f"(demand={self.jobs[self.cursor].gpus}, cap={self.vc_capacities[action] if 0 <= action < self.num_vcs else 'OOB'})"
             )
         job = self.jobs[self.cursor]
-        demand = job.gpus
-        rel = self.releases[action]
-        if demand == 1:
-            chosen = np.array([int(np.argmin(rel))], dtype=np.int64)
-        else:
-            # Stable mergesort preserves exact (release_time, slot_index) FIFO order
-            chosen = np.argsort(rel, kind="mergesort")[:demand]
-        starts = np.maximum(job.request.submit, rel[chosen])
-        ends = starts + job.runtime
-        return chosen, starts, ends
+        earliest_allowed = max(job.request.submit, self.time)
+        return self._preview_vc(action, earliest_allowed)
 
-    def step(self, action: int):
-        """Assign arriving job to virtual cluster `action` (Eq. 4-9, 13).
+    def preview_defer(self, action: int) -> tuple[int, np.ndarray, np.ndarray, np.ndarray]:
+        """Return (best_vc, chosen_slots, branch_starts, branch_ends) for a single-step DEFER action.
 
-        Returns:
-            next_obs: float32[state_dim]
-            vec_reward: float32[2] = [G(R_i^{CE}), F(R_i^{QoS})] (Eq. 13)
-            done: bool (True after all jobs on the day are scheduled)
-            truncated: bool (always False; full tails are always accounted)
-            info: dict with per-job physical metrics and next action_mask
+        Selects the capacity-feasible VC with earliest start >= submit + horizon,
+        breaking ties by lowest VC carbon multiplier (Cleanest-Idle-at-(t + h)).
         """
         action = int(action)
-        chosen, starts, ends = self.preview(action)
+        if not (self.num_vcs <= action < self.action_dim) or not self.mask()[action]:
+            raise ValueError(f"illegal DEFER action {action} for job {self.jobs[self.cursor].job_id}")
         job = self.jobs[self.cursor]
-        req, out = job.request, job.outcome
+        horizon = self.defer_horizons[action - self.num_vcs]
+        earliest = max(job.request.submit, self.time) + horizon
 
-        # Commit non-preemptive FIFO GPU reservations
-        self.releases[action][chosen] = ends
+        best_key = None
+        best_res = None
+        for vc in range(self.num_vcs):
+            if self.vc_capacities[vc] < job.gpus:
+                continue
+            chosen, starts, ends = self._preview_vc(vc, earliest)
+            # Round start times to 1e-6 so floating-point noise never breaks clean-VC ties
+            key = (
+                round(float(starts.max()), 6),
+                round(float(starts.mean()), 6),
+                float(self.factors[vc]),
+                vc,
+            )
+            if best_key is None or key < best_key:
+                best_key = key
+                best_res = (vc, chosen, starts, ends)
+        assert best_res is not None
+        return best_res
+
+    def _commit_slots(
+        self,
+        vc: int,
+        chosen: np.ndarray,
+        starts: np.ndarray,
+        ends: np.ndarray,
+        now: float,
+    ) -> None:
+        """Commit non-overlapping [start, end] bookings onto `vc`, preserving usable gaps."""
+        rel = self.releases[vc]
+        bookings = self.slot_bookings[vc]
+        for s_raw, st_raw, et_raw in zip(chosen, starts, ends):
+            s = int(s_raw)
+            st = float(st_raw)
+            et = float(et_raw)
+            if s in bookings:
+                ivs = bookings[s]
+                bisect.insort(ivs, (st, et))
+                # Prune completed past intervals and merge touching intervals
+                merged: list[tuple[float, float]] = []
+                for iv_s, iv_e in ivs:
+                    if iv_e <= now + 1e-9:
+                        continue
+                    if merged and merged[-1][1] >= iv_s - 1e-9:
+                        merged[-1] = (merged[-1][0], max(merged[-1][1], iv_e))
+                    else:
+                        merged.append((iv_s, iv_e))
+                if not merged:
+                    del bookings[s]
+                    rel[s] = max(float(rel[s]), et)
+                elif len(merged) == 1 and merged[0][0] <= now + 1e-9:
+                    del bookings[s]
+                    rel[s] = merged[0][1]
+                else:
+                    bookings[s] = merged
+                    rel[s] = merged[-1][1]
+            else:
+                cur_rel = float(rel[s])
+                if st > max(now, cur_rel) + 1e-9:
+                    ivs = []
+                    if cur_rel > now + 1e-9:
+                        ivs.append((now, cur_rel))
+                    ivs.append((st, et))
+                    bookings[s] = ivs
+                    rel[s] = et
+                else:
+                    rel[s] = max(cur_rel, et)
+
+    def step(self, action: int):
+        """Execute immediate VC placement (0..num_vcs-1) or single-step DEFER (num_vcs..action_dim-1).
+
+        Every job is decided in strictly one step and yields one exact vector reward,
+        preserving standard single-step Bellman credit assignment.
+        """
+        action = int(action)
+        if not (0 <= action < self.action_dim) or not self.mask()[action]:
+            raise ValueError(f"illegal action {action} for job {self.jobs[self.cursor].job_id}")
+
+        job_idx = self.cursor
+        job = self.jobs[job_idx]
+        req, out = job.request, job.outcome
+        now = self.time
+
+        is_deferred = action >= self.num_vcs
+        defer_horizon = 0.0
+        if is_deferred:
+            defer_horizon = self.defer_horizons[action - self.num_vcs]
+            vc_id, chosen, starts, ends = self.preview_defer(action)
+            self.defer_counts[req.job_id] = self.defer_counts.get(req.job_id, 0) + 1
+            self.total_defer_actions += 1
+        else:
+            vc_id = action
+            chosen, starts, ends = self.preview(action)
+
+        # Commit non-preemptive GPU reservations (preserving earlier gaps when deferred)
+        self._commit_slots(vc_id, chosen, starts, ends, now)
         if float(ends.max()) > self.carbon.end:
             self.carbon_extrapolated = True
 
-        # Record concrete per-GPU placements
-        self.routes[req.job_id] = action
+        # Record concrete per-GPU placements (wait counts from original submit time!)
+        self.routes[req.job_id] = vc_id
         self.starts[req.job_id] = float(starts.min())
         self.ends[req.job_id] = float(ends.max())
         max_wait = float(starts.max() - req.submit)
         self.waits[req.job_id] = max_wait
 
-        slot_nodes_vc = self.slot_nodes[action]
+        slot_nodes_vc = self.slot_nodes[vc_id]
         self.assignments[req.job_id] = [
             (
                 int(slot_nodes_vc[s]),
@@ -386,16 +689,15 @@ class SchedulingEnv:
             for s, st, et in zip(chosen, starts, ends)
         ]
         self.vc_slot_assignments[req.job_id] = [
-            (action, int(s), float(st), float(et))
+            (vc_id, int(s), float(st), float(et))
             for s, st, et in zip(chosen, starts, ends)
         ]
 
-        # Eq. (5)-(7): QoS reward
+        # Eq. (5)-(6): exact paper QoS (always tracked for evaluation)
         j_t = actual_running_time(max_wait, job.runtime)
         r_qos = qos_reward(job.runtime, j_t)
-        f_qos = scaled_qos_reward(r_qos)
 
-        # Eq. (8)-(9): Carbon emission & scaled carbon reward
+        # Eq. (8): exact carbon emission
         if self.power_mode == "trace" and out.edges is not None and out.watts is not None:
             unique_starts, counts = np.unique(starts, return_counts=True)
             energy_kwh = 0.0
@@ -412,7 +714,7 @@ class SchedulingEnv:
                 frac = float(cnt) / n_branches
                 energy_kwh += ekwh * frac
                 base_kg += ekg * frac
-            r_ce = base_kg * 1000.0 * float(self.factors[action])
+            r_ce = base_kg * 1000.0 * float(self.factors[vc_id])
         else:
             energy_kwh, base_g = gpu_branch_cost(
                 starts,
@@ -422,21 +724,29 @@ class SchedulingEnv:
                 allow_wrap=self.allow_carbon_wrap,
                 pue=self.pue,
             )
-            r_ce = base_g * float(self.factors[action])
+            r_ce = base_g * float(self.factors[vc_id])
 
-        g_ce = scaled_carbon_reward(r_ce)
-        vec_r = np.array([g_ce, f_qos], dtype=np.float32)
+        # Compute 2-objective vector reward (paper Eq. 7/9 or additive_relative same-scale)
+        if self.reward_mode == "additive_relative":
+            assert self._ref_carbon_g is not None
+            vec64 = additive_reward_vector(r_ce, float(self._ref_carbon_g[job_idx]), r_qos)
+            r_c_out, r_q_out = float(vec64[0]), float(vec64[1])
+            vec_r = vec64.astype(np.float32)
+        else:
+            r_c_out = scaled_carbon_reward(r_ce)
+            r_q_out = scaled_qos_reward(r_qos)
+            vec_r = np.array([r_c_out, r_q_out], dtype=np.float32)
 
         self.job_energy_kwh[req.job_id] = energy_kwh
         self.job_carbon_g[req.job_id] = r_ce
         self.job_qos[req.job_id] = r_qos
-        self.job_vector_rewards.append([g_ce, f_qos])
+        self.job_vector_rewards.append([r_c_out, r_q_out])
         self.cohort_energy_kwh += energy_kwh
         self.cohort_carbon_g += r_ce
         self.action_counts[action] += 1
 
-        self.cursor += 1
         self.steps += 1
+        self.cursor += 1
         done = self.cursor >= len(self.jobs)
         if done:
             max_end = max(
@@ -448,11 +758,14 @@ class SchedulingEnv:
             )
             self.time = float(max_end)
         else:
-            self.time = self.jobs[self.cursor].request.submit
+            self.time = float(self.jobs[self.cursor].request.submit)
 
         info = dict(
             job_id=req.job_id,
-            virtual_cluster=action,
+            deferred=is_deferred,
+            defer_horizon=defer_horizon,
+            defer_count=self.defer_counts.get(req.job_id, 0),
+            virtual_cluster=vc_id,
             gpus=job.gpus,
             runtime_seconds=job.runtime,
             wait_seconds=max_wait,
@@ -460,16 +773,19 @@ class SchedulingEnv:
             carbon_g=r_ce,
             carbon_kg=r_ce / 1000.0,
             energy_kwh=energy_kwh,
-            carbon_reward=g_ce,
-            qos_reward=f_qos,
-            vector_reward=[g_ce, f_qos],
+            carbon_reward=r_c_out,
+            qos_reward=r_q_out,
+            vector_reward=[r_c_out, r_q_out],
             action_mask=self.mask(),
         )
         return self.observation(), vec_r, done, False, info
 
     def verify_schedule(self) -> bool:
         """Independently verify non-overlap, capacity, duration, and completeness."""
-        if self.cursor != len(self.jobs) or len(self.vc_slot_assignments) != len(self.jobs):
+        if (
+            self.cursor != len(self.jobs)
+            or len(self.vc_slot_assignments) != len(self.jobs)
+        ):
             raise ValueError("incomplete schedule: not all jobs scheduled")
 
         slot_intervals: dict[tuple[int, int], list[tuple[float, float]]] = {}
@@ -498,7 +814,8 @@ class SchedulingEnv:
                 slot_intervals.setdefault((vc, slot), []).append((st, et))
 
         for key, intervals in slot_intervals.items():
-            for (s1, e1), (s2, e2) in zip(intervals, intervals[1:]):
+            ordered = sorted(intervals) if self.defer_horizons else intervals
+            for (s1, e1), (s2, e2) in zip(ordered, ordered[1:]):
                 if e1 > s2 + 1e-9:
                     raise ValueError(f"GPU overlap or FIFO violation on VC/slot {key}")
         return True
@@ -611,6 +928,9 @@ class SchedulingEnv:
             mean_carbon_reward=float(vec_rewards[:, 0].mean()),
             mean_qos_reward=float(vec_rewards[:, 1].mean()),
             action_counts=self.action_counts.tolist(),
+            deferred_jobs=len(self.defer_counts),
+            total_defer_actions=int(self.total_defer_actions),
+            defer_horizons=list(self.defer_horizons),
             vc_gpus=self.vc_capacities.tolist(),
             carbon_multipliers=self.factors.tolist(),
             makespan_hours=float(horizon_s / 3600.0),
@@ -622,10 +942,13 @@ class SchedulingEnv:
         """Compact snapshot of mutable episode state for checkpoint/resume."""
         return dict(
             protocol=PROTOCOL,
+            defer_counts=dict(self.defer_counts),
+            total_defer_actions=self.total_defer_actions,
             cursor=self.cursor,
             steps=self.steps,
             time=self.time,
             releases=[r.copy() for r in self.releases],
+            slot_bookings=copy.deepcopy(self.slot_bookings),
             routes=dict(self.routes),
             starts=dict(self.starts),
             ends=dict(self.ends),
@@ -646,9 +969,14 @@ class SchedulingEnv:
         if snap.get("protocol") != PROTOCOL:
             raise ValueError("incompatible environment snapshot protocol")
         self.cursor = int(snap["cursor"])
+        self.defer_counts = dict(snap.get("defer_counts", {}))
+        self.total_defer_actions = int(snap.get("total_defer_actions", 0))
         self.steps = int(snap["steps"])
         self.time = float(snap["time"])
         self.releases = [np.array(r, dtype=np.float64) for r in snap["releases"]]
+        self.slot_bookings = copy.deepcopy(
+            snap.get("slot_bookings", [{} for _ in range(self.num_vcs)])
+        )
         self.routes = dict(snap["routes"])
         self.starts = dict(snap["starts"])
         self.ends = dict(snap["ends"])

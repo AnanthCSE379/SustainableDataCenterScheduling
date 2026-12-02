@@ -152,6 +152,7 @@ class D3QNConfig:
     loss_type: str = "mse"  # "mse" (paper Alg. 1 line 14) or "huber" (Smooth-L1 stabilized)
     huber_delta: float = 1.0
     layer_norm: bool = False  # True adds LayerNorm before hidden ReLUs to prevent Q-drift
+    reward_mode: str = "paper"  # "paper" (Eq. 14 multiplicative) or "additive_relative" (linear)
     input_scale: tuple[float, ...] | None = None
     seed: int = 0
 
@@ -178,6 +179,10 @@ class D3QNConfig:
             raise ValueError(f"loss_type must be 'mse' or 'huber', got {self.loss_type!r}")
         if not (self.huber_delta > 0 and np.isfinite(self.huber_delta)):
             raise ValueError("huber_delta must be positive and finite")
+        if self.reward_mode not in ("paper", "additive_relative"):
+            raise ValueError(
+                f"reward_mode must be 'paper' or 'additive_relative', got {self.reward_mode!r}"
+            )
         if self.input_scale is not None:
             arr = np.asarray(self.input_scale, dtype=np.float64)
             if not np.isfinite(arr).all() or (arr <= 0).any():
@@ -617,7 +622,7 @@ class D3QN:
         self.episodes += 1
 
     def observe_reward(self, vector_reward: np.ndarray) -> float:
-        p = float(scalarize(vector_reward, self.preference))
+        p = float(scalarize(vector_reward, self.preference, reward_mode=self.config.reward_mode))
         self.reward_stats.update(p)
         return p
 
@@ -644,9 +649,12 @@ class D3QN:
             return None
         batch = buffer.sample_tensors(self.config.batch_size, self.sample_rng, device=self.device)
 
-        # Eq. (14) & Eq. (15) on device
+        # Scalarize & standardize (Eq. 14/15 or additive linear) on device
         lam = torch.tensor(self.preference, dtype=torch.float32, device=self.device)
-        raw_p = torch.prod(torch.pow(batch["vector_rewards"], lam[None, :]), dim=1)
+        if self.config.reward_mode == "additive_relative":
+            raw_p = torch.sum(batch["vector_rewards"] * lam[None, :], dim=1)
+        else:
+            raw_p = torch.prod(torch.pow(batch["vector_rewards"], lam[None, :]), dim=1)
         std_denom = max(self.reward_stats.std, 1e-6)
         rewards = (raw_p - self.reward_stats.mean) / std_denom
 
@@ -846,7 +854,7 @@ class BatchedD3QNEnsemble:
     def observe_reward(self, vector_reward: np.ndarray) -> list[float]:
         out = []
         for n, pref in enumerate(self.preferences):
-            p = float(scalarize(vector_reward, pref))
+            p = float(scalarize(vector_reward, pref, reward_mode=self.config.reward_mode))
             self.reward_stats[n].update(p)
             out.append(p)
         return out
@@ -897,10 +905,14 @@ class BatchedD3QNEnsemble:
             self.config.batch_size, self.sample_rngs, device=self.device
         )
 
-        # Eq. (14): P_{i,n} = G^{lam_CE,n} * F^{lam_QoS,n}  -> shape (N, B)
-        raw_p = torch.prod(
-            torch.pow(batch["vector_rewards"], self._pref_tensor[:, None, :]), dim=2
-        )
+        # Scalarize 2-objective reward -> shape (N, B)
+        if self.config.reward_mode == "additive_relative":
+            raw_p = torch.sum(batch["vector_rewards"] * self._pref_tensor[:, None, :], dim=2)
+        else:
+            # Eq. (14): P_{i,n} = G^{lam_CE,n} * F^{lam_QoS,n}
+            raw_p = torch.prod(
+                torch.pow(batch["vector_rewards"], self._pref_tensor[:, None, :]), dim=2
+            )
         # Eq. (15): per-learner running Z-score standardization
         means = torch.tensor(
             [rs.mean for rs in self.reward_stats], dtype=torch.float32, device=self.device

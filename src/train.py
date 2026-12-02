@@ -179,6 +179,10 @@ def make_env_factory(bundle: dict, day: str, topology: dict, config: dict):
     gpu_power_watts = float(config.get("gpu_power_watts", 600.0))
     power_mode = str(config.get("power_mode", "paper"))
     state_mode = str(config.get("state_mode", "paper"))
+    reward_mode = str(config.get("reward_mode", "paper"))
+    defer_horizons = tuple(float(h) for h in config.get("defer_horizons", ()))
+    max_total_defer = float(config.get("max_total_defer", 21600.0))
+    min_defer_runtime = float(config.get("min_defer_runtime", 3600.0))
     pue = bundle.get("pue") if config.get("use_pue", False) else None
     carbon = bundle["carbon"]
 
@@ -195,6 +199,10 @@ def make_env_factory(bundle: dict, day: str, topology: dict, config: dict):
             gpu_power_watts=gpu_power_watts,
             power_mode=power_mode,
             state_mode=state_mode,
+            reward_mode=reward_mode,
+            defer_horizons=defer_horizons,
+            max_total_defer=max_total_defer,
+            min_defer_runtime=min_defer_runtime,
             pue=pue,
         )
 
@@ -234,6 +242,7 @@ def validate_config(config: dict) -> None:
         loss_type=str(config.get("loss_type", "mse")),
         huber_delta=float(config.get("huber_delta", 1.0)),
         layer_norm=bool(config.get("layer_norm", False)),
+        reward_mode=str(config.get("reward_mode", "paper")),
     )
 
 
@@ -266,7 +275,7 @@ def train_edrl(
 
     sample_env = env_factories[train_days[0]]()
     state_dim = sample_env.state_dim
-    action_dim = sample_env.num_vcs
+    action_dim = sample_env.action_dim
     input_scale = sample_env.observation_scale()
 
     preferences = [tuple(float(x) for x in p) for p in config["preferences"]]
@@ -291,9 +300,11 @@ def train_edrl(
     )
     if verbose:
         print(
-            f"Device: {device_note} | batch_size={config['batch_size']} | "
-            f"replay={config['replay_capacity']} | loss={config.get('loss_type', 'mse')} | "
-            f"layer_norm={bool(config.get('layer_norm', False))} | lr={config['learning_rate']} | tau={config['tau']}",
+            f"Device: {device_note} | state_dim={state_dim} ({config.get('state_mode', 'paper')}) | "
+            f"reward_mode={config.get('reward_mode', 'paper')} | action_dim={action_dim} | "
+            f"batch_size={config['batch_size']} | replay={config['replay_capacity']} | "
+            f"loss={config.get('loss_type', 'mse')} | layer_norm={bool(config.get('layer_norm', False))} | "
+            f"lr={config['learning_rate']} | tau={config['tau']}",
             flush=True,
         )
 
@@ -328,6 +339,7 @@ def train_edrl(
                 loss_type=str(config.get("loss_type", "mse")),
                 huber_delta=float(config.get("huber_delta", 1.0)),
                 layer_norm=bool(config.get("layer_norm", False)),
+                reward_mode=str(config.get("reward_mode", "paper")),
                 input_scale=input_scale,
                 seed=base_seed,
             ),
@@ -381,7 +393,7 @@ def train_edrl(
                 env, "train", base_seed, iteration, day, total_steps
             )
 
-        # Algorithm 1 line 4: for each Job_i in J do
+        # Algorithm 1 line 4: step through every job arrival (1 job = 1 step = 1 exact reward)
         while True:
             mask = env.mask()
             before = None
@@ -400,15 +412,15 @@ def train_edrl(
                     state, train_weights, mask, diagnostics=q_details
                 )
 
-            # Algorithm 1 line 7: take action, observe vector reward (G, F) and next state
+            # Algorithm 1 line 7: take action, observe vector reward and next state
             next_state, vec_reward, done, _, info = env.step(action)
             total_steps += 1
-
-            # Update per-learner running reward statistics (Eq. 14 & 15)
-            per_agent_p = ensemble.observe_reward(vec_reward)
             ensemble.steps += 1
 
-            # Algorithm 1 line 8: add transition to replay buffer D
+            # Update per-learner running reward statistics (Eq. 15)
+            per_agent_p = ensemble.observe_reward(vec_reward)
+
+            # Algorithm 1 line 8: store transition directly (standard single-step Bellman)
             buffer.append(
                 state=state,
                 action=action,
@@ -638,6 +650,17 @@ def run_experiment(args) -> dict:
         config["batch_size"] = int(args.batch_size)
     if getattr(args, "loss", None) is not None:
         config["loss_type"] = str(args.loss)
+    if getattr(args, "state_mode", None) is not None:
+        config["state_mode"] = str(args.state_mode)
+    if getattr(args, "reward_mode", None) is not None:
+        config["reward_mode"] = str(args.reward_mode)
+    if getattr(args, "defer_horizons", None) is not None:
+        raw_h = str(args.defer_horizons).strip()
+        config["defer_horizons"] = [float(x) for x in raw_h.split(",") if x.strip()] if raw_h else []
+    if getattr(args, "max_total_defer", None) is not None:
+        config["max_total_defer"] = float(args.max_total_defer)
+    if getattr(args, "min_defer_runtime", None) is not None:
+        config["min_defer_runtime"] = float(args.min_defer_runtime)
     if args.smoke:
         config["iterations"] = min(int(config["iterations"]), 20)
         config["learning_starts"] = 64
@@ -885,6 +908,11 @@ def main():
     parser.add_argument("--update-every", type=int, default=None, help="Gradient update interval T")
     parser.add_argument("--batch-size", type=int, default=None, help="Mini-batch size per learner")
     parser.add_argument("--loss", default=None, choices=["huber", "mse"], help="TD loss function (default from config.json: huber; paper preset uses mse)")
+    parser.add_argument("--state-mode", default=None, choices=["paper", "paper_ci", "paper_ci_forecast", "paper_ci_window_forecast"], help="State mode: paper (11-dim), paper_ci (12-dim), paper_ci_forecast (12 + point CI deltas), or paper_ci_window_forecast (12 + job-window avg CI deltas)")
+    parser.add_argument("--reward-mode", default=None, choices=["paper", "additive_relative"], help="Reward mode: paper (Eq. 7/9/14 multiplicative) or additive_relative (linear lam_CE * rel_saving + lam_QoS * R_QoS)")
+    parser.add_argument("--defer-horizons", default=None, help="Comma-separated single-step DEFER horizons in seconds, e.g. '900,3600,10800,21600' (empty disables DEFER)")
+    parser.add_argument("--max-total-defer", type=float, default=None, help="Maximum legal DEFER horizon in seconds (default 21600 = 6h)")
+    parser.add_argument("--min-defer-runtime", type=float, default=None, help="Minimum job runtime (s) eligible for DEFER actions (default 3600 = 1h)")
     parser.add_argument("--preset", default="m3pro", choices=["m3pro", "paper"], help="Hyperparameter preset: m3pro (stabilized 256-wide, B=512, Huber+LayerNorm) or paper (128-wide, B=128, MSE)")
     parser.add_argument("--device", default=None, choices=["auto", "mps", "cpu", "cuda"], help="Compute device (default: auto benchmarks MPS vs CPU)")
     parser.add_argument("--smoke", action="store_true", help="Fast smoke run (20 iterations)")

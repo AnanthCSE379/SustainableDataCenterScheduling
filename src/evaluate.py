@@ -108,7 +108,7 @@ class Heuristic:
         self.kind = kind
 
     def act(self, env: SchedulingEnv) -> int:
-        legal = np.flatnonzero(env.mask())
+        legal = np.flatnonzero(env.mask()[: env.num_vcs])
         if self.kind == "lowest_carbon":
             return int(min(legal, key=lambda a: (float(env.factors[a]), int(a))))
         if self.kind == "round_robin":
@@ -477,31 +477,69 @@ class EDRLScheduler:
             q_stds = np.array([max(a.q_stats.std, 1e-6) for a in self.agents], dtype=np.float64)
 
             obs_buf = np.empty((k_policies, state_dim), dtype=np.float32)
-            for _ in range(n_jobs):
-                mask = envs[0].mask()
-                for k, env in enumerate(envs):
-                    obs_buf[k] = env.observation()
+            if not envs[0].defer_horizons:
+                for _ in range(n_jobs):
+                    mask = envs[0].mask()
+                    for k, env in enumerate(envs):
+                        obs_buf[k] = env.observation()
 
-                # Single batched forward pass for all N agents x K policies -> (N, K, J)
-                x = torch.from_numpy(obs_buf).to(self.device)
-                x_exp = x.unsqueeze(0).expand(n_agents, k_policies, state_dim)
-                raw_q = self._batched_net(x_exp).cpu().numpy().astype(np.float64)
+                    # Single batched forward pass for all N agents x K policies -> (N, K, J)
+                    x = torch.from_numpy(obs_buf).to(self.device)
+                    x_exp = x.unsqueeze(0).expand(n_agents, k_policies, state_dim)
+                    raw_q = self._batched_net(x_exp).cpu().numpy().astype(np.float64)
 
-                # Standardize each agent identically to InferenceAgent.standardized_q
-                z_q = np.empty_like(raw_q)
-                for n in range(n_agents):
-                    if use_running[n]:
-                        z_q[n] = (raw_q[n] - q_means[n]) / q_stds[n]
-                    else:
-                        norms = np.linalg.norm(raw_q[n][:, mask], axis=1, keepdims=True)
-                        z_q[n] = np.where(norms > 1e-8, raw_q[n] / np.maximum(norms, 1e-8), 0.0)
+                    # Standardize each agent identically to InferenceAgent.standardized_q
+                    z_q = np.empty_like(raw_q)
+                    for n in range(n_agents):
+                        if use_running[n]:
+                            z_q[n] = (raw_q[n] - q_means[n]) / q_stds[n]
+                        else:
+                            norms = np.linalg.norm(raw_q[n][:, mask], axis=1, keepdims=True)
+                            z_q[n] = np.where(norms > 1e-8, raw_q[n] / np.maximum(norms, 1e-8), 0.0)
 
-                # Vectorized ensemble combination W · Z(Q)^T -> (K, J)
-                scores = np.einsum("kn,nkj->kj", w_mat, z_q)
-                scores[:, ~mask] = -np.inf
-                actions = scores.argmax(axis=1)
-                for k, env in enumerate(envs):
-                    env.step(int(actions[k]))
+                    # Vectorized ensemble combination W · Z(Q)^T -> (K, J)
+                    scores = np.einsum("kn,nkj->kj", w_mat, z_q)
+                    scores[:, ~mask] = -np.inf
+                    actions = scores.argmax(axis=1)
+                    for k, env in enumerate(envs):
+                        env.step(int(actions[k]))
+            else:
+                # Variable-length episodes when DEFER actions are enabled:
+                # batch all still-active policies with per-policy action masks.
+                active = list(range(k_policies))
+                action_dim = envs[0].action_dim
+                while active:
+                    m_act = len(active)
+                    obs_act = np.empty((m_act, state_dim), dtype=np.float32)
+                    mask_act = np.empty((m_act, action_dim), dtype=bool)
+                    for i, k in enumerate(active):
+                        obs_act[i] = envs[k].observation()
+                        mask_act[i] = envs[k].mask()
+
+                    x = torch.from_numpy(obs_act).to(self.device)
+                    x_exp = x.unsqueeze(0).expand(n_agents, m_act, state_dim)
+                    raw_q = self._batched_net(x_exp).cpu().numpy().astype(np.float64)
+
+                    z_q = np.empty_like(raw_q)
+                    for n in range(n_agents):
+                        if use_running[n]:
+                            z_q[n] = (raw_q[n] - q_means[n]) / q_stds[n]
+                        else:
+                            masked_q = np.where(mask_act, raw_q[n], 0.0)
+                            norms = np.linalg.norm(masked_q, axis=1, keepdims=True)
+                            z_q[n] = np.where(norms > 1e-8, raw_q[n] / np.maximum(norms, 1e-8), 0.0)
+
+                    w_sub = w_mat[active]
+                    scores = np.einsum("kn,nkj->kj", w_sub, z_q)
+                    scores[~mask_act] = -np.inf
+                    actions = scores.argmax(axis=1)
+
+                    next_active = []
+                    for i, k in enumerate(active):
+                        _, _, done, _, _ = envs[k].step(int(actions[i]))
+                        if not done:
+                            next_active.append(k)
+                    active = next_active
 
             all_rows = [
                 dict(policy=label, ensemble_weights=list(w), **env.metrics())
@@ -580,6 +618,10 @@ def evaluate_split(
     gpu_power_watts = float(config.get("gpu_power_watts", 600.0))
     power_mode = str(config.get("power_mode", "paper"))
     state_mode = str(config.get("state_mode", "paper"))
+    reward_mode = str(config.get("reward_mode", "paper"))
+    defer_horizons = tuple(float(h) for h in config.get("defer_horizons", ()))
+    max_total_defer = float(config.get("max_total_defer", 21600.0))
+    min_defer_runtime = float(config.get("min_defer_runtime", 3600.0))
     pue = bundle.get("pue") if config.get("use_pue", False) else None
     capacity = sum(topology["node_counts"])
 
@@ -604,6 +646,10 @@ def evaluate_split(
                 gpu_power_watts=gpu_power_watts,
                 power_mode=power_mode,
                 state_mode=state_mode,
+                reward_mode=reward_mode,
+                defer_horizons=defer_horizons,
+                max_total_defer=max_total_defer,
+                min_defer_runtime=min_defer_runtime,
                 pue=pue,
             )
 

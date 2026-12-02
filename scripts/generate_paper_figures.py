@@ -23,11 +23,15 @@ from matplotlib.dates import DateFormatter
 import matplotlib.pyplot as plt
 import numpy as np
 
+import sys
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
 from src.data import case_jobs, load_dataset, timestamp
 from src.environment import SchedulingEnv
 from src.evaluate import EDRLScheduler, Heuristic, rollout
 
-ROOT = Path(__file__).resolve().parent
 
 
 def smooth(vals, window: int = 25) -> np.ndarray:

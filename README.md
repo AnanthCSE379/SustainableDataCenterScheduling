@@ -1,97 +1,157 @@
-# Sustainable Data Center Scheduling (EDRL)
+# Sustainable Data Center Scheduling
 
-Faithful implementation of:
+GPU job scheduling for data centers using Ensemble Reinforcement Learning (D3QN) to lower carbon emissions while keeping job wait times (QoS) low.
 
-> Y. Wang, W. Sun, P. Ren, and G. Harrison, **"Multi-Objective Low-Carbon Scheduling Method for Data Centers Based on Ensemble Reinforcement Learning,"** *IEEE Transactions on Smart Grid*, vol. 17, no. 1, pp. 297–308, Jan. 2026.
+The base model comes from:
 
-## Paper Fidelity Summary (`edrl-paper-v1`)
+> Y. Wang, W. Sun, P. Ren, and G. Harrison, *"Multi-Objective Low-Carbon Scheduling Method for Data Centers Based on Ensemble Reinforcement Learning,"* IEEE Transactions on Smart Grid, vol. 17, no. 1, pp. 297–308, Jan. 2026.
 
-| Component | Paper Reference | Implementation |
-|---|---|---|
-| Workload tuple | Eq. (1): $(J_i^{id}, J_i^{at}, J_i^{gpu}, J_i^L)$ | `src/data.py` (`Job`, `Request`, `Outcome`) |
-| Virtual clusters | Eq. (2): $J=8$ VCs, $VC_j^{CI} \sim U[1.0, 1.2]$ | `src/environment.py` (`virtual_topology`) |
-| State space | Eq. (3): $[J_i^{at}, J_i^{gpu}, J_i^L, N_t^{VC_1}, \dots, N_t^{VC_J}]$ ($3+J=11$ dims) | `SchedulingEnv.observation()` + static `input_scale` |
-| Action space | Eq. (4): capacity-feasible VCs; busy VCs queue in non-preemptive FIFO order | `SchedulingEnv.mask()` & `step()` (no artificial QoS blocking) |
-| QoS reward | Eqs. (5)–(7): $J_i^T = \max_k T_{i,k}^{wait} + J_i^L$, $R_i^{QoS}=J_i^L/J_i^T$, $F=1+R_i^{QoS}$ | `src/rewards.py` |
-| Carbon reward | Eqs. (8)–(9): $R_i^{CE}=VC_j^{CI}\sum_k \int_{st_k}^{et_k}\Gamma(t)\,dt$ (600 W/GPU), $G=\frac{1}{1+\ln(e+R_i^{CE})}$ | `src/data.py` & `src/rewards.py` |
-| Preference scalarization | Eq. (14)–(15): $P_{i,n}=G^{\lambda_{CE,n}} F^{\lambda_{QoS,n}}$ with $\lambda \in \{(1.8,0.2),(1.0,1.0),(0.2,1.8)\}$, running Z-score $Z(P_{i,n})$ | `src/rewards.py` (`scalarize`, `RunningStats`) |
-| Base agent (D3QN) | Section III-A & IV-A: 3×128 ReLU trunk, 64–32 Value & Advantage heads, Eq. (11) Double DQN, Eq. (12) Dueling, MSE loss, Adam $\alpha=10^{-4}$, $\gamma=0.99$ | `src/model.py` (`DuelingNetwork`, `D3QN`) |
-| Soft target update | Algorithm 1 line 15 (Polyak averaging, $\tau=0.01$): $\hat{\theta} \leftarrow (1-\tau)\hat{\theta} + \tau\theta$ | `src/model.py` (`target.lerp_(online, tau)`) |
-| Ensemble voting & $Z(Q)$ | Algorithm 1 lines 5 & 16: per-learner running $(\mu_{Q,n}, \sigma_{Q,n})$ saved into checkpoints & inference exports; $a_i = \arg\max_a W \cdot Z(Q)^T$ | `src/model.py` & `src/evaluate.py` (`combined_q`, `EDRLScheduler`) |
-| Exploration | Algorithm 1 line 21: $\epsilon$ decays multiplicatively $0.4 \to 0.1$ with $\epsilon_{decay}=0.995$ per iteration | `D3QN.epsilon` & `end_episode()` |
+On top of the base setup, this repo adds stabilized training (Huber loss + LayerNorm), single-step job deferral with interval-gap packing, grid carbon forecast features (point-in-time and full job-window averages), and linear relative carbon rewards.
 
-## Repository Layout
+## How It Works
+
+- **Cluster model:** The Marconi100 GPU cluster is split into 8 virtual clusters (VCs) with different carbon multipliers in `[1.0, 1.2]`. Jobs inside each VC run in non-preemptive FIFO order.
+- **Agents:** Three D3QN agents train together on a shared replay buffer with different Carbon vs. QoS preferences: `(1.8, 0.2)`, `(1.0, 1.0)`, and `(0.2, 1.8)`. At inference, their Z-normalized Q-values are combined with weights `W = (w_CE, w_bal, w_QoS)`.
+- **Actions:** Pick one of the 8 VCs for immediate placement, or (when enabled) pick a single-step `DEFER` horizon (for example `15m, 1h, 3h, 6h, 12h, 24h`) to reserve clean future GPU slots while leaving earlier gaps open for shorter jobs.
+- **State modes (`--state-mode`):**
+  - `paper` (11 dims): arrival time, GPU demand, runtime, and idle GPUs on each VC.
+  - `paper_ci` (12 dims): adds current grid carbon intensity.
+  - `paper_ci_forecast` (`12 + H` dims): adds point-in-time relative carbon deltas at each defer horizon.
+  - `paper_ci_window_forecast` (`12 + H` dims): replaces point snapshots with average carbon intensity over the job's actual runtime window `[t, t + L]` and shifted windows `[t + h, t + h + L]`.
+- **Reward modes (`--reward-mode`):**
+  - `paper`: multiplicative log-carbon and QoS reward from the paper.
+  - `additive_relative`: linear combination of relative carbon saving `clip(1 - actual/ref, -1, 1)` and QoS `runtime / (runtime + wait)`.
+
+## Project Layout
 
 ```text
-train.py           CLI launcher for Algorithm 1 EDRL training
-schedule.py        Post-training scheduling CLI: load a trained model, schedule any day, build Pareto front & plots
-config.json        Paper hyperparameters and experiment configuration
-eda.py             Standalone descriptive time-series EDA
-dashboard.py       Read-only Streamlit inspection UI
-Makefile           Convenience targets (install, test, train-smoke, dashboard)
+train.py              Training CLI (supports --background and --resume)
+schedule.py           Evaluate trained models on single days or val/test splits
+config.json           Default multi-day split and training settings
+dashboard.py          Local Streamlit viewer for schedules and traces
+eda.py                Dataset exploratory analysis
+Makefile              Common shortcuts for install, tests, training, and evaluation
 
 src/
-  data.py          Job loading (Eq. 1) and exact piecewise carbon integration (Eq. 8) with tail wrapping
-  rewards.py       Exact Eqs. (5)-(9), (13)-(15) and Welford RunningStats
-  environment.py   Arrival-driven multi-VC FIFO GPU simulator (Eqs. 2-4) with schedule verifier
-  model.py         D3QN base agent, SharedReplayBuffer, RunningStats, InferenceAgent
-  evaluate.py      combined_q, EDRLScheduler, baselines, Pareto front, and paper Figs. 4-6 plotting
-  train.py         Algorithm 1 co-training loop, checkpoint/resume, and end-of-run evaluation
-  inspection.py    Optional SQLite per-action trace recorder for dashboard playback
+  data.py             Marconi100 job loader and piecewise carbon integration
+  environment.py      Multi-VC GPU simulator, interval-gap deferrals, schedule checks
+  rewards.py          QoS/carbon rewards, scalarization, running stats
+  model.py            D3QN, batched ensemble networks, shared replay buffer
+  evaluate.py         Baselines, Pareto sweeps, operating-point selection, plots
+  train.py            Main training loop, checkpointing, validation
+  inspection.py       Optional SQLite step trace recorder for the dashboard
 
-tests/             Unit and integration tests (compatible with both pytest and unittest)
-docs/paper.pdf     Reference paper
+scripts/              Carbon data extraction and analysis/plotting scripts
+tests/                Unit and integration tests
+docs/                 Reference paper (paper.pdf) and notes
+data/                 Job logs and external carbon intensity CSVs
+results/              Saved runs, checkpoints, reports, and plots
 ```
 
-## Quick Start
-
-### 1. Train the EDRL Ensemble (Algorithm 1)
+## Setup
 
 ```bash
-# Fast smoke run (20 iterations)
-python3 train.py --day 2021-06-16 --smoke --run-id smoke_june16
+# Create .venv and install packages
+make install
 
-# Full paper case study (800 iterations, matching Section IV-B)
-python3 train.py --day 2021-06-16 --iterations 800 --run-id case_june16
+# Or install directly with pip
+python3 -m pip install -r requirements.txt
+```
+
+Make sure the Marconi100 job files and carbon intensity CSVs (for example `data/external/carbon_emissions_data_15m.csv` for `IT-NO`, or `data/external/carbon_emissions_DE_5m.csv` for `DE`) are placed under `data/`.
+
+To fetch another grid zone from Electricity Maps API v5:
+
+```bash
+python3 scripts/carbon_emissions_data_extraction.py --zone DE --granularity 5_minutes \
+  --output data/external/carbon_emissions_DE_5m.csv
+```
+
+## Usage
+
+### 1. Train
+
+The default split in `config.json` trains on May (`2021-05-02` to `2021-05-31`), validates and freezes ensemble weights on June, and tests on July.
+
+```bash
+# Quick 20-iteration sanity check
+make train-smoke
+
+# Stabilized paper baseline (no defer)
+make train-baseline
+
+# Additive relative reward + 6h point-CI forecast + unmasked defer
+make train-defer-6h
+
+# Additive relative reward + 24h job-window CI forecast + unmasked defer
+make train-defer-24h
+```
+
+Or run `train.py` directly with custom flags:
+
+```bash
+python3 train.py \
+  --run-id exp3_window24h_alldefer \
+  --state-mode paper_ci_window_forecast \
+  --reward-mode additive_relative \
+  --defer-horizons 900,3600,10800,21600,43200,86400 \
+  --max-total-defer 86400 \
+  --min-defer-runtime 0 \
+  --iterations 1500 \
+  --device cpu
 
 # Resume an interrupted run
-python3 train.py --day 2021-06-16 --iterations 800 --run-id case_june16 --resume
+python3 train.py --run-id exp3_window24h_alldefer --resume
+
+# Run in the background (logs to results/<run_id>/training.log)
+python3 train.py --background --run-id my_run --iterations 1500 --device cpu
 ```
 
-Training automatically exports:
-- `results/<run_id>/final_model.pt` (and `models/trained/<run_id>/final_model.pt`)
-- `results/<run_id>/convergence.png` (Fig. 4)
-- `results/<run_id>/schedule_comparison.png` (Fig. 5)
-- `results/<run_id>/pareto_front.png` (Fig. 6)
-- `results/<run_id>/schedule_qos_focused.csv` & `schedule_carbon_focused.csv`
-- `results/<run_id>/evaluation_report.json`
+Outputs are saved to `results/<run_id>/` (`best_model.pt`, `final_model.pt`, `checkpoint.pt`, `convergence.png`, `pareto_front_val.png`, `frozen_validation.json`, and `evaluation_report.json`).
 
-### 2. Schedule Jobs Using a Trained Model (`schedule.py`)
+### 2. Evaluate and Schedule
 
 ```bash
-# Generate full Pareto front + QoS/Carbon schedules + Fig. 5 & 6 plots:
-python3 schedule.py --model results/case_june16/final_model.pt --day 2021-06-16 --pareto
+# Freeze ensemble weights on the June validation split
+make eval-val MODEL=results/exp2_additive_forecast_alldefer/best_model.pt
 
-# Schedule with specific ensemble weights W = (w_Carbon, w_Balanced, w_QoS):
-python3 schedule.py --model results/case_june16/final_model.pt --day 2021-06-16 --weights 0.8 0.1 0.1
+# Run one-shot evaluation on the July test split using frozen June weights
+make eval-test MODEL=results/exp2_additive_forecast_alldefer/best_model.pt
+
+# Schedule a single day with explicit weights (w_CE, w_bal, w_QoS)
+python3 schedule.py --model results/exp2_additive_forecast_alldefer/best_model.pt \
+  --day 2021-07-08 --weights 0.6 0.2 0.2
+
+# Sweep the full Pareto front for a single day
+python3 schedule.py --model results/exp2_additive_forecast_alldefer/best_model.pt \
+  --day 2021-06-29 --pareto
 ```
 
-Or use `EDRLScheduler` directly in Python:
-
-```python
-from src.evaluate import EDRLScheduler
-
-scheduler = EDRLScheduler.load("results/case_june16/final_model.pt")
-result = scheduler.schedule_day(env, weights=(0.7, 0.2, 0.1))
-print(result["metrics"])
-```
-
-### 3. Run Tests
+### 3. Tests and Dashboard
 
 ```bash
-# With pytest (inside .venv):
+# Run tests
 make test
 
-# Or with stdlib unittest:
-python3 -m unittest discover -s tests -p "test_[!e]*.py" -v
+# Check formatting and lint
+make check
+
+# Open the local Streamlit dashboard
+make dashboard
 ```
+
+## Main Results (28-Day Unseen July, 259,091 Jobs, Italy IT-NO)
+
+All RL models below were trained on May only, with weights frozen on June validation and evaluated on `2021-07-02` through `2021-07-29`.
+
+| Policy | CO₂ (kg) | vs FIFO | vs Cleanest-Idle | Pooled QoS | Mean Wait | P99 Wait |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| Historical Log | 247,357 | -1.41% | -0.04% | 0.3520 | 11.6h | 95.8h |
+| Earliest-Finish (FIFO) | 250,891 | 0.00% | +1.39% | 0.8528 | 25m | 7.2h |
+| Cleanest-Idle | 247,446 | -1.37% | 0.00% | 0.8546 | 25m | 7.1h |
+| Lowest-Carbon (greedy VC) | 224,431 | -10.55% | -9.30% | 0.1412 | 46.1h | 181.7h |
+| Paper Baseline `v2` (balanced) | 248,382 | -1.00% | +0.38% | 0.9058 | 40m | 16.1h |
+| `e2_0` (6h defer, balanced) | 245,298 | -2.23% | -0.87% | 0.8856 | 1.3h | 26.6h |
+| `e2_0` (6h defer, carbon-focused) | 235,981 | -5.94% | -4.63% | 0.7838 | 3.1h | 51.1h |
+| `e3` (24h window-CI, static carbon-focused) | 240,414 | -4.18% | -2.84% | 0.7866 | 1.8h | 23.7h |
+| `e3` + state-dependent weights (`>= 4 GPUh`) | 233,260 | -7.03% | -5.73% | 0.8938 | 1.0h | 24.0h |

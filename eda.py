@@ -1,4 +1,4 @@
-"""Plain time-series EDA. Reads source columns only; never imports training.
+"""
 
 Examples:
     python eda.py
