@@ -1,5 +1,7 @@
 """Dueling Double DQN (D3QN) agents, batched ensemble network, and replay buffer."""
 
+# Contains the code for the model construction
+
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
