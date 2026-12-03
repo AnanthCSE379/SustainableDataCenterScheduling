@@ -11,24 +11,26 @@ PYTHON_FILES := train.py schedule.py eda.py dashboard.py scripts src tests
 .DEFAULT_GOAL := help
 .PHONY: help install format format-check lint test check \
 	train-smoke train-baseline train-defer-6h train-defer-24h train-defer-48h \
-	eval-val eval-test dashboard inspect-demo
+	eval-val eval-test eval-baselines-28d compare-28d dashboard inspect-demo
 
 help:
-	@echo "make install          Create .venv and install dependencies"
-	@echo "make format           Format Python files with Black"
-	@echo "make format-check     Check formatting without modifying files"
-	@echo "make lint             Check syntax and undefined names with Ruff"
-	@echo "make test             Run the test suite (pytest if available, else unittest)"
-	@echo "make check            Run format-check, lint, and test"
-	@echo "make train-smoke      Run a quick 20-iteration training check"
-	@echo "make train-baseline   Train stabilized paper baseline (paper_ci, no defer)"
-	@echo "make train-defer-6h   Train 6h forecast + additive reward + defer"
-	@echo "make train-defer-24h  Train 24h effective forecast + energy-weighted reward"
-	@echo "make train-defer-48h  Train 48h effective forecast + energy-weighted reward"
-	@echo "make eval-val         Freeze weights on June validation (MODEL=...)"
-	@echo "make eval-test        Evaluate frozen model on July test split (MODEL=...)"
-	@echo "make dashboard        Start the local Streamlit dashboard"
-	@echo "make inspect-demo     Record a sample heuristic trace for the dashboard"
+	@echo "make install             Create .venv and install dependencies"
+	@echo "make format              Format Python files with Black"
+	@echo "make format-check        Check formatting without modifying files"
+	@echo "make lint                Check syntax and undefined names with Ruff"
+	@echo "make test                Run the test suite (pytest if available, else unittest)"
+	@echo "make check               Run format-check, lint, and test"
+	@echo "make train-smoke         Run a quick 20-iteration training check"
+	@echo "make train-baseline      Train stabilized paper baseline (paper_ci, no defer)"
+	@echo "make train-defer-6h      Train 6h forecast + additive reward + defer"
+	@echo "make train-defer-24h     Train 24h effective forecast + energy-weighted reward"
+	@echo "make train-defer-48h     Train 48h effective forecast + energy-weighted reward"
+	@echo "make eval-val            Freeze weights on June validation (MODEL=...)"
+	@echo "make eval-test           Evaluate frozen model on July test split (MODEL=...)"
+	@echo "make eval-baselines-28d  Run 28-day July SJF and EASY-Backfill baselines"
+	@echo "make compare-28d         Print 28-day July comparison table from saved results"
+	@echo "make dashboard           Start the local Streamlit dashboard"
+	@echo "make inspect-demo        Record a sample heuristic trace for the dashboard"
 
 $(VENV_PYTHON):
 	$(PYTHON) -m venv "$(VENV)"
@@ -119,6 +121,12 @@ eval-val:
 
 eval-test:
 	"$(RUN_PYTHON)" -B schedule.py --model "$(MODEL)" --split test --device "$(DEVICE)"
+
+eval-baselines-28d:
+	"$(RUN_PYTHON)" -B scripts/eval_28day_baselines.py
+
+compare-28d:
+	"$(RUN_PYTHON)" -B scripts/compare_28day.py
 
 dashboard:
 	"$(RUN_PYTHON)" -m streamlit run dashboard.py --server.address 127.0.0.1 --browser.gatherUsageStats false

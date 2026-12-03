@@ -1076,7 +1076,7 @@ class SchedulingEnv:
         )
         return self.observation(), vec_r, done, False, info
 
-    def verify_schedule(self) -> bool:
+    def verify_schedule(self, check_fifo: bool | None = None) -> bool:
         """Independently verify non-overlap, capacity, duration, and completeness."""
         if (
             self.cursor != len(self.jobs)
@@ -1109,8 +1109,9 @@ class SchedulingEnv:
                     raise ValueError(f"job {jid}: branch duration mismatch")
                 slot_intervals.setdefault((vc, slot), []).append((st, et))
 
+        enforce_fifo = (not self.defer_horizons) if check_fifo is None else bool(check_fifo)
         for key, intervals in slot_intervals.items():
-            ordered = sorted(intervals) if self.defer_horizons else intervals
+            ordered = intervals if enforce_fifo else sorted(intervals)
             for (s1, e1), (s2, e2) in zip(ordered, ordered[1:]):
                 if e1 > s2 + 1e-9:
                     raise ValueError(f"GPU overlap or FIFO violation on VC/slot {key}")

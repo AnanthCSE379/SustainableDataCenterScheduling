@@ -138,6 +138,14 @@ python3 schedule.py --model results/exp7_effective_energy_48h/best_model.pt \
 # Sweep the full Pareto front for a single day
 python3 schedule.py --model results/exp7_effective_energy_48h/best_model.pt \
   --day 2021-06-29 --pareto
+# Run 28-day July SJF and EASY-Backfill baselines (saved once into results/full_july_28day_benchmark.json)
+make eval-baselines-28d
+
+# Print instant 28-day comparison table from saved results
+make compare-28d
+
+# Evaluate a new trained model on all 28 July days and append to the comparison table
+python3 scripts/compare_28day.py --eval-model results/exp7_effective_energy_48h/best_model.pt --prefix exp7_check
 ```
 
 ### 3. Tests and Dashboard
@@ -162,6 +170,8 @@ All RL models were evaluated once on `2021-07-02` through `2021-07-29` using wei
 | Historical Log | 247,357 | -1.41% | -0.04% | 0.3520 | 11.6h | 95.8h |
 | Earliest-Finish (FIFO) | 250,891 | 0.00% | +1.39% | 0.8528 | 25m | 7.2h |
 | Cleanest-Idle | 247,446 | -1.37% | 0.00% | 0.8546 | 25m | 7.1h |
+| SJF (Shortest Job First) | 248,272 | -1.04% | +0.33% | 0.9048 | 22m | 9.1h |
+| EASY-Backfill | 251,207 | +0.13% | +1.52% | 0.8999 | 9m | 2.7h |
 | Lowest-Carbon (greedy VC) | 224,431 | -10.55% | -9.30% | 0.1412 | 46.1h | 181.7h |
 | Paper Baseline `v2` (balanced) | 248,382 | -1.00% | +0.38% | 0.9058 | 40m | 16.1h |
 | `e2_0` (6h defer, carbon-focused) | 235,981 | -5.94% | -4.63% | 0.7838 | 3.1h | 51.1h |

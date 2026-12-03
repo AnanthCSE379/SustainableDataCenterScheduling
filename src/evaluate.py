@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import heapq
 import multiprocessing as mp
 from pathlib import Path
 import tempfile
@@ -13,6 +14,7 @@ import torch
 from .data import Carbon, gpu_branch_cost, profile_cost, timestamp
 from .environment import PROTOCOL, SchedulingEnv
 from .model import BatchedDuelingNetwork, InferenceAgent
+from .rewards import actual_running_time, qos_reward, scaled_carbon_reward, scaled_qos_reward
 
 
 def combined_q(
@@ -130,6 +132,233 @@ def rollout(
         if done:
             break
     metrics = env.metrics()
+    if not return_schedule and not return_profile:
+        return metrics
+    out = [metrics]
+    if return_schedule:
+        out.append(env.schedule_records())
+    if return_profile:
+        out.append(env.running_gpu_profile(hours=profile_hours))
+    return tuple(out)
+
+
+def run_queue_baseline(
+    env: SchedulingEnv,
+    kind: str,
+    return_schedule: bool = False,
+    return_profile: bool = False,
+    profile_hours: float = 36.0,
+):
+    """Run an online queue-based baseline ('sjf' or 'easy_backfill') on `env`.
+
+    Uses the same cluster topology, warm jobs, job arrival times, runtimes, and
+    carbon/QoS accounting as SchedulingEnv, then checks non-overlapping slot
+    assignments with env.metrics().
+    """
+    if kind not in ("sjf", "easy_backfill"):
+        raise ValueError(f"unknown queue baseline: {kind}")
+
+    env.reset()
+    jobs = env.jobs
+    n_jobs = len(jobs)
+    num_vcs = env.num_vcs
+    vc_caps = [int(c) for c in env.vc_capacities]
+
+    # Split each VC's slots into currently free slots and active warm-job completions
+    free_slots: list[list[int]] = [[] for _ in range(num_vcs)]
+    completions: list[tuple[float, int, tuple[int, ...]]] = []
+    # Active running groups per VC: maps end_time -> count of GPUs finishing then
+    vc_busy: list[dict[float, int]] = [{} for _ in range(num_vcs)]
+    for vc in range(num_vcs):
+        by_end: dict[float, list[int]] = {}
+        for slot_idx, rel_end in enumerate(env._initial_releases[vc]):
+            rel_f = float(rel_end)
+            if rel_f <= env.start:
+                free_slots[vc].append(slot_idx)
+            else:
+                by_end.setdefault(rel_f, []).append(slot_idx)
+        for end_t, slots in by_end.items():
+            heapq.heappush(completions, (end_t, vc, tuple(slots)))
+            vc_busy[vc][end_t] = vc_busy[vc].get(end_t, 0) + len(slots)
+
+    def _pick_idle_vc(demand: int) -> int | None:
+        # Lowest VC index that can start the job right now (matches earliest_finish tie-break)
+        for vc in range(num_vcs):
+            if len(free_slots[vc]) >= demand:
+                return vc
+        return None
+
+    def _shadow_reservation(head_gpus: int) -> tuple[int, float, int]:
+        # Earliest time `t_res` and VC `vc_res` where `head_gpus` slots will be free
+        best_vc = -1
+        best_t = float("inf")
+        best_extra = 0
+        for vc in range(num_vcs):
+            if vc_caps[vc] < head_gpus:
+                continue
+            acc = len(free_slots[vc])
+            if acc >= head_gpus:
+                return vc, -1.0, acc - head_gpus
+            t_res = float("inf")
+            for end_t in sorted(vc_busy[vc]):
+                acc += vc_busy[vc][end_t]
+                if acc >= head_gpus:
+                    t_res = end_t
+                    break
+            if t_res < best_t - 1e-9 or (abs(t_res - best_t) <= 1e-9 and (best_vc < 0 or vc < best_vc)):
+                best_vc = vc
+                best_t = t_res
+                best_extra = acc - head_gpus
+        if best_vc < 0 or not np.isfinite(best_t):
+            raise RuntimeError(f"could not compute shadow reservation for {head_gpus} GPUs")
+        return best_vc, best_t, best_extra
+
+    def _start_job(job, vc: int, start_t: float) -> None:
+        req, out = job.request, job.outcome
+        end_t = start_t + job.runtime
+        chosen = [free_slots[vc].pop() for _ in range(job.gpus)]
+        heapq.heappush(completions, (end_t, vc, tuple(chosen)))
+        vc_busy[vc][end_t] = vc_busy[vc].get(end_t, 0) + job.gpus
+
+        if end_t > env.carbon.end:
+            env.carbon_extrapolated = True
+
+        env.routes[req.job_id] = vc
+        env.starts[req.job_id] = start_t
+        env.ends[req.job_id] = end_t
+        wait_s = max(0.0, start_t - req.submit)
+        env.waits[req.job_id] = wait_s
+
+        if env.record_assignments:
+            slot_nodes_vc = env.slot_nodes[vc]
+            env.assignments[req.job_id] = [
+                (int(slot_nodes_vc[s]), int(s % env.gpus_per_node), start_t, end_t)
+                for s in chosen
+            ]
+            env.vc_slot_assignments[req.job_id] = [
+                (vc, int(s), start_t, end_t) for s in chosen
+            ]
+
+        j_t = actual_running_time(wait_s, job.runtime)
+        r_qos = qos_reward(job.runtime, j_t)
+        if env.power_mode == "trace" and out.edges is not None and out.watts is not None:
+            energy_kwh, base_kg = profile_cost(
+                out,
+                env.carbon,
+                start_t,
+                allow_wrap=env.allow_carbon_wrap,
+                pue=env.pue,
+            )
+            r_ce = base_kg * 1000.0 * float(env.factors[vc])
+        else:
+            starts_arr = np.full(job.gpus, start_t, dtype=np.float64)
+            ends_arr = np.full(job.gpus, end_t, dtype=np.float64)
+            energy_kwh, base_g = gpu_branch_cost(
+                starts_arr,
+                ends_arr,
+                env.carbon,
+                env.gpu_power_watts,
+                allow_wrap=env.allow_carbon_wrap,
+                pue=env.pue,
+            )
+            r_ce = base_g * float(env.factors[vc])
+
+        env.job_energy_kwh[req.job_id] = energy_kwh
+        env.job_carbon_g[req.job_id] = r_ce
+        env.job_qos[req.job_id] = r_qos
+        env.job_vector_rewards.append([scaled_carbon_reward(r_ce), scaled_qos_reward(r_qos)])
+        env.cohort_energy_kwh += energy_kwh
+        env.cohort_carbon_g += r_ce
+        env.action_counts[vc] += 1
+
+    arr_idx = 0
+    sjf_heap: list[tuple[float, float, int, object]] = []
+    fifo_queue: list = []
+
+    while arr_idx < n_jobs or sjf_heap or fifo_queue:
+        has_pending = bool(sjf_heap) if kind == "sjf" else bool(fifo_queue)
+        next_arr = jobs[arr_idx].submit if arr_idx < n_jobs else float("inf")
+        next_comp = completions[0][0] if completions else float("inf")
+        if not has_pending:
+            now = next_arr
+        else:
+            now = min(next_arr, next_comp)
+
+        # Free all GPU slots whose running jobs finish by `now`
+        while completions and completions[0][0] <= now:
+            end_t, vc, slots = heapq.heappop(completions)
+            free_slots[vc].extend(slots)
+            rem = vc_busy[vc].get(end_t, 0) - len(slots)
+            if rem <= 0:
+                vc_busy[vc].pop(end_t, None)
+            else:
+                vc_busy[vc][end_t] = rem
+
+        # Admit jobs arriving at or before `now`
+        while arr_idx < n_jobs and jobs[arr_idx].submit <= now:
+            j = jobs[arr_idx]
+            if kind == "sjf":
+                heapq.heappush(sjf_heap, (j.runtime, j.submit, j.job_id, j))
+            else:
+                fifo_queue.append(j)
+            arr_idx += 1
+
+        if kind == "sjf":
+            # Non-preemptive SJF: dispatch shortest waiting job while it fits
+            while sjf_heap:
+                _, _, _, cand = sjf_heap[0]
+                vc = _pick_idle_vc(cand.gpus)
+                if vc is None:
+                    break
+                heapq.heappop(sjf_heap)
+                _start_job(cand, vc, now)
+        else:
+            # EASY-Backfill: FIFO head dispatch, then shadow reserve head and backfill
+            while fifo_queue:
+                head = fifo_queue[0]
+                vc = _pick_idle_vc(head.gpus)
+                if vc is None:
+                    break
+                fifo_queue.pop(0)
+                _start_job(head, vc, now)
+
+            if len(fifo_queue) > 1:
+                head = fifo_queue[0]
+                vc_res, t_res, extra_free = _shadow_reservation(head.gpus)
+                remaining = [head]
+                for cand in fifo_queue[1:]:
+                    picked_vc = None
+                    for vc in range(num_vcs):
+                        if len(free_slots[vc]) < cand.gpus:
+                            continue
+                        if vc != vc_res:
+                            picked_vc = vc
+                            break
+                        if now + cand.runtime <= t_res or cand.gpus <= extra_free:
+                            picked_vc = vc
+                            break
+                    if picked_vc is not None:
+                        _start_job(cand, picked_vc, now)
+                        if picked_vc == vc_res and now + cand.runtime > t_res:
+                            extra_free -= cand.gpus
+                    else:
+                        remaining.append(cand)
+                fifo_queue = remaining
+
+    env.cursor = n_jobs
+    env.steps = n_jobs
+    env.time = float(
+        max(
+            [
+                env.arrivals_end,
+                *env.ends.values(),
+                *[j.outcome.original_end for j in env.warm_jobs],
+            ]
+        )
+    )
+    if env.record_assignments:
+        env.verify_schedule(check_fifo=False)
+    metrics = env.metrics(verify=False)
     if not return_schedule and not return_profile:
         return metrics
     out = [metrics]

@@ -15,6 +15,7 @@ from src.evaluate import (
     export_schedule_csv,
     pareto_front,
     rollout,
+    run_queue_baseline,
     weight_grid,
 )
 from src.model import RunningStats
@@ -180,6 +181,53 @@ class TestTrainingAndScheduling(unittest.TestCase):
         # Both VCs are idle (0 wait), VC 1 has lower carbon factor (1.0 < 1.2)
         self.assertEqual(Heuristic("earliest_finish").act(env), 0)
         self.assertEqual(Heuristic("cleanest_idle").act(env), 1)
+
+    def test_sjf_baseline_runs_shortest_waiting_job_first(self):
+        # Single-VC capacity equivalent: 2 VCs of 2 GPUs, fill both until t=100
+        top = simple_topology(node_counts=(1, 1), carbon_multipliers=(1.0, 1.2), gpus_per_node=2)
+        jobs = [
+            synthetic_job(0, submit=DAY_START, runtime=100.0, gpus=2),
+            synthetic_job(1, submit=DAY_START, runtime=100.0, gpus=2),
+            synthetic_job(2, submit=DAY_START + 10.0, runtime=500.0, gpus=2),  # arrives first, long
+            synthetic_job(3, submit=DAY_START + 20.0, runtime=30.0, gpus=2),   # arrives second, short
+            synthetic_job(4, submit=DAY_START + 30.0, runtime=80.0, gpus=2),   # medium
+        ]
+        env = tiny_env(jobs=jobs, topology=top)
+        metrics = run_queue_baseline(env, "sjf")
+        self.assertEqual(metrics["completed"], 5)
+        # At t=100 both VCs free up: shortest two waiting jobs (3 and 4) start at 100
+        self.assertAlmostEqual(env.starts[3], DAY_START + 100.0, places=6)
+        self.assertAlmostEqual(env.starts[4], DAY_START + 100.0, places=6)
+        # Long job 2 waits until job 3 finishes at t=130
+        self.assertAlmostEqual(env.starts[2], DAY_START + 130.0, places=6)
+
+    def test_easy_backfill_shadow_reservation_and_backfill(self):
+        # VC 0 and VC 1 each have 4 GPUs
+        top = simple_topology(node_counts=(2, 2), carbon_multipliers=(1.0, 1.2), gpus_per_node=2)
+        jobs = [
+            synthetic_job(0, submit=DAY_START, runtime=100.0, gpus=2),         # VC 0 [0, 100] (2 free left)
+            synthetic_job(1, submit=DAY_START, runtime=200.0, gpus=3),         # VC 1 [0, 200] (1 free left)
+            synthetic_job(2, submit=DAY_START + 10.0, runtime=50.0, gpus=3),   # Head: shadow on VC 0 at t=100 (extra_free=1)
+            synthetic_job(3, submit=DAY_START + 20.0, runtime=90.0, gpus=2),   # Finishes at 110 > 100 and needs 2 > extra_free -> blocked
+            synthetic_job(4, submit=DAY_START + 25.0, runtime=60.0, gpus=1),   # Finishes at 85 <= 100 -> backfills on VC 0 at t=25
+            synthetic_job(5, submit=DAY_START + 30.0, runtime=150.0, gpus=1),  # Runs past 100, uses extra_free=1 -> backfills on VC 0 at t=30
+            synthetic_job(6, submit=DAY_START + 35.0, runtime=150.0, gpus=1),  # VC 0 full, backfills on VC 1 (!= vc_res) at t=35
+        ]
+        env = tiny_env(jobs=jobs, topology=top)
+        metrics = run_queue_baseline(env, "easy_backfill")
+        self.assertEqual(metrics["completed"], 7)
+        # Jobs 4, 5, and 6 all backfill immediately without delaying Head Job 2
+        self.assertAlmostEqual(env.starts[4], DAY_START + 25.0, places=6)
+        self.assertEqual(env.routes[4], 0)
+        self.assertAlmostEqual(env.starts[5], DAY_START + 30.0, places=6)
+        self.assertEqual(env.routes[5], 0)
+        self.assertAlmostEqual(env.starts[6], DAY_START + 35.0, places=6)
+        self.assertEqual(env.routes[6], 1)
+        # Head Job 2 starts on time at its shadow reservation t=100 on VC 0
+        self.assertAlmostEqual(env.starts[2], DAY_START + 100.0, places=6)
+        self.assertEqual(env.routes[2], 0)
+        # Blocked Job 3 starts at t=150 once Job 2 finishes
+        self.assertAlmostEqual(env.starts[3], DAY_START + 150.0, places=6)
 
 
 if __name__ == "__main__":
