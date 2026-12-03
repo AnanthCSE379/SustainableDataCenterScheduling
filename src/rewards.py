@@ -1,15 +1,4 @@
-"""Paper reward functions and online standardization (Eqs. 5-9, 13-15, Alg. 1).
-
-Equations from Wang et al., IEEE Transactions on Smart Grid, Jan. 2026:
-    Eq. (5):  J_i^T      = max_{k=1..J_i^gpu} T_{i,k}^{wait} + J_i^L
-    Eq. (6):  R_i^{QoS}  = J_i^L / J_i^T                       in (0, 1]
-    Eq. (7):  F(R_i^QoS) = 1 + R_i^{QoS}                       in [1, 2]
-    Eq. (8):  R_i^{CE}   = VC_j^{CI} * sum_k int_{st_k}^{et_k} Gamma(t) dt
-    Eq. (9):  G(R_i^CE)  = 1 / (1 + ln(e + R_i^{CE}))          in (0, 0.5]
-    Eq. (13): R(s,a,s')  = (G(R_i^{CE}), F(R_i^{QoS}))
-    Eq. (14): P_{i,n}    = G(R_i^{CE})^{lambda_{CE,n}} * F(R_i^{QoS})^{lambda_{QoS,n}}
-    Eq. (15): Z(P_{i,n}) = (P_{i,n} - mu_n) / sigma_n
-"""
+"""Reward functions and online standardization for QoS and carbon objectives."""
 
 from __future__ import annotations
 
@@ -17,50 +6,44 @@ import math
 import numpy as np
 
 
-# Default preference weightings (lambda_CE, lambda_QoS) from Section IV-A (p. 303)
+# Default (carbon, qos) preference weights for the three ensemble agents
 DEFAULT_PREFERENCES: tuple[tuple[float, float], ...] = (
-    (1.8, 0.2),  # Agent 0: Carbon emission focused
-    (1.0, 1.0),  # Agent 1: Balanced
-    (0.2, 1.8),  # Agent 2: QoS focused
+    (1.8, 0.2),  # carbon focused
+    (1.0, 1.0),  # balanced
+    (0.2, 1.8),  # qos focused
 )
 
 
 def actual_running_time(max_wait_seconds: float, job_length_seconds: float) -> float:
-    """Eq. (5): J_i^T = max_k T_{i,k}^{wait} + J_i^L."""
+    """Total turnaround time: max per-GPU wait plus runtime."""
     if max_wait_seconds < 0 or job_length_seconds <= 0:
         raise ValueError("max_wait_seconds must be >= 0 and job_length_seconds > 0")
     return float(max_wait_seconds + job_length_seconds)
 
 
 def qos_reward(job_length_seconds: float, actual_time_seconds: float) -> float:
-    """Eq. (6): R_i^{QoS} = J_i^L / J_i^T in (0, 1]."""
+    """QoS score: runtime / turnaround_time, bounded in (0, 1]."""
     if job_length_seconds <= 0 or actual_time_seconds < job_length_seconds:
         raise ValueError("actual_time_seconds must be >= job_length_seconds > 0")
     return float(job_length_seconds / actual_time_seconds)
 
 
 def scaled_qos_reward(r_qos: float) -> float:
-    """Eq. (7): F(R_i^{QoS}) = 1 + R_i^{QoS} in [1, 2]."""
+    """Paper QoS scaling: 1 + r_qos in [1, 2]."""
     if not (0.0 <= r_qos <= 1.0 + 1e-12):
         raise ValueError(f"R_i^QoS must be in [0, 1], got {r_qos}")
     return float(1.0 + min(1.0, max(0.0, r_qos)))
 
 
 def scaled_carbon_reward(r_ce: float) -> float:
-    """Eq. (9): G(R_i^{CE}) = 1 / (1 + ln(e + R_i^{CE})) in (0, 0.5]."""
+    """Paper carbon scaling: 1 / (1 + ln(e + r_ce)) in (0, 0.5]."""
     if not np.isfinite(r_ce) or r_ce < 0.0:
         raise ValueError(f"R_i^CE must be finite and >= 0, got {r_ce}")
     return float(1.0 / (1.0 + math.log(math.e + r_ce)))
 
 
 def relative_carbon_reward(r_ce: float, ref_ce: float) -> float:
-    """Same-scale relative carbon saving vs. immediate average-VC execution.
-
-    Returns 1 - r_ce / max(ref_ce, 1e-9), clipped to [-1.0, 1.0]:
-    - 0.0: equal to immediate execution on an average VC
-    - > 0: fraction of carbon saved (e.g., +0.15 for a 15% CO2 reduction)
-    - < 0: fraction of extra carbon emitted
-    """
+    """Relative carbon saving vs running immediately on an average VC, clipped to [-1, 1]."""
     if not np.isfinite(r_ce) or r_ce < 0.0:
         raise ValueError(f"R_i^CE must be finite and >= 0, got {r_ce}")
     if not np.isfinite(ref_ce) or ref_ce < 0.0:
@@ -72,7 +55,7 @@ def relative_carbon_reward(r_ce: float, ref_ce: float) -> float:
 
 
 def additive_reward_vector(r_ce: float, ref_ce: float, r_qos: float) -> np.ndarray:
-    """Same-scale reward vector [r_CE_rel, R_i^{QoS}] for additive scalarization."""
+    """Two-objective reward vector [relative_carbon_saving, r_qos]."""
     if not (0.0 <= r_qos <= 1.0 + 1e-12):
         raise ValueError(f"R_i^QoS must be in [0, 1], got {r_qos}")
     return np.array(
@@ -81,8 +64,23 @@ def additive_reward_vector(r_ce: float, ref_ce: float, r_qos: float) -> np.ndarr
     )
 
 
+def additive_energy_weighted_reward_vector(
+    r_ce: float, ref_ce: float, r_qos: float, gpu_hours: float
+) -> np.ndarray:
+    """Additive reward with carbon weighted by ln(1 + gpu_hours) so heavy jobs matter more."""
+    if not (0.0 <= r_qos <= 1.0 + 1e-12):
+        raise ValueError(f"R_i^QoS must be in [0, 1], got {r_qos}")
+    if not np.isfinite(gpu_hours) or gpu_hours < 0.0:
+        raise ValueError(f"gpu_hours must be finite and >= 0, got {gpu_hours}")
+    weight = math.log1p(float(gpu_hours))
+    return np.array(
+        [relative_carbon_reward(r_ce, ref_ce) * weight, float(min(1.0, max(0.0, r_qos)))],
+        dtype=np.float64,
+    )
+
+
 def reward_vector(r_ce: float, r_qos: float) -> np.ndarray:
-    """Eq. (13): return [G(R_i^{CE}), F(R_i^{QoS})] as float64[2]."""
+    """Paper reward vector [G(r_ce), F(r_qos)]."""
     return np.array(
         [scaled_carbon_reward(r_ce), scaled_qos_reward(r_qos)], dtype=np.float64
     )
@@ -93,21 +91,15 @@ def scalarize(
     preference: tuple[float, float] | np.ndarray,
     reward_mode: str = "paper",
 ) -> np.ndarray | float:
-    """Scalarize 2-objective vector reward(s).
-
-    - reward_mode='paper' (Eq. 14): P_{i,n} = prod_m R_{i,m}^{lambda_{m,n}}
-    - reward_mode='additive_relative': P_{i,n} = sum_m lambda_{m,n} * R_{i,m}
-
-    Accepts either a single vector reward of shape (2,) or a batch of shape (B, 2).
-    """
+    """Combine a 2-objective reward vector (or batch of shape (B, 2)) into a scalar."""
     r = np.asarray(vector_rewards, dtype=np.float64)
     lam = np.asarray(preference, dtype=np.float64)
     if lam.shape != (2,) or not np.isfinite(lam).all() or (lam < 0).any():
         raise ValueError(f"invalid preference vector: {preference}")
-    if reward_mode not in ("paper", "additive_relative"):
+    if reward_mode not in ("paper", "additive_relative", "additive_energy_weighted"):
         raise ValueError(f"unknown reward_mode: {reward_mode!r}")
 
-    if reward_mode == "additive_relative":
+    if reward_mode in ("additive_relative", "additive_energy_weighted"):
         if r.ndim == 1:
             if r.shape != (2,) or not np.isfinite(r).all():
                 raise ValueError(f"invalid reward vector: {vector_rewards}")
@@ -130,13 +122,7 @@ def scalarize(
 
 
 class RunningStats:
-    """Welford online mean and standard deviation tracker.
-
-    Used for:
-    - Eq. (15): standardizing each learner's multiplicative reward P_{i,n}
-    - Algorithm 1 line 16: tracking each learner's Q-value mean mu and std sigma
-      for Z(Q) ensemble combination (Algorithm 1 line 5).
-    """
+    """Online mean and std tracker (Welford's algorithm) for reward and Q-value z-scoring."""
 
     def __init__(self, count: int = 0, mean: float = 0.0, m2: float = 0.0):
         self.count = int(count)

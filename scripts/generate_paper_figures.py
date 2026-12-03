@@ -380,7 +380,7 @@ def main() -> None:
     w_bal = ev["selected_weights"]["edrl_balanced"]
     w_eq = ev["selected_weights"]["edrl_equal"]
 
-    # ALL 4 Fig. 5 plots strictly use the SAME full-month May-trained model (best_model.pt)!
+    # All 4 Fig. 5 plots use the same May-trained model (best_model.pt)
     model_path = multiday_run / "best_model.pt"
     make_fig5(bundle, "2021-06-29", model_path, w_eq, w_bal, "Unseen June Mild", out_dir / "fig5_schedule_june29_mild.png")
     make_fig5(bundle, "2021-07-17", model_path, w_eq, w_bal, "Unseen July Light", out_dir / "fig5_schedule_july17_light.png")

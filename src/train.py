@@ -1,14 +1,4 @@
-"""Algorithm 1 EDRL Training Pipeline (Wang et al., IEEE TSG, Jan. 2026).
-
-Supports:
-1. Paper Case-Study Mode (default): trains the 3-agent D3QN ensemble on a
-   chosen study day for N iterations (Algorithm 1), tracks convergence (Fig. 4),
-   snapshots the Pareto front at milestone iterations (Fig. 6), exports the
-   trained inference model, schedules the day under QoS-focused and
-   Carbon-focused weights (Fig. 5), and compares against real-world logs.
-2. Multi-Day Generalization Mode: trains across a list of training days and
-   evaluates the trained ensemble on held-out evaluation days.
-"""
+"""Training loop, checkpointing, and CLI for the 3-agent D3QN scheduler."""
 
 from __future__ import annotations
 
@@ -27,9 +17,7 @@ from .data import case_jobs, load_dataset, timestamp
 from .environment import PROTOCOL, SchedulingEnv, virtual_topology
 from .evaluate import (
     EDRLScheduler,
-    Ensemble,
     Heuristic,
-    combined_q,
     evaluate_split,
     export_schedule_csv,
     historical_log_baseline,
@@ -48,10 +36,23 @@ from .model import (
 
 ROOT = Path(__file__).resolve().parents[1]
 
-
-# ---------------------------------------------------------------------------
-# Serialization & locking helpers
-# ---------------------------------------------------------------------------
+# Chronological split presets (June 11-15 skipped due to cluster maintenance; July stays held out)
+OPTION_B_TRAIN_DAYS = [f"2021-05-{d:02d}" for d in range(2, 32)] + [
+    f"2021-06-{d:02d}" for d in range(1, 11)
+]
+MAY15_JUN10_TRAIN_DAYS = [f"2021-05-{d:02d}" for d in range(15, 32)] + [
+    f"2021-06-{d:02d}" for d in range(1, 11)
+]
+OPTION_B_VAL_DAYS = [
+    "2021-06-17",
+    "2021-06-18",
+    "2021-06-19",
+    "2021-06-22",
+    "2021-06-23",
+    "2021-06-24",
+    "2021-06-25",
+    "2021-06-29",
+]
 
 
 def json_default(value):
@@ -145,13 +146,8 @@ def load_checkpoint(path: str | Path, device: str | torch.device = "cpu"):
     return ensemble, buffer, payload["topology"], payload["config"], payload["context"]
 
 
-# ---------------------------------------------------------------------------
-# Environment & topology builders
-# ---------------------------------------------------------------------------
-
-
 def make_topology(bundle: dict, days: list[str], config: dict) -> dict:
-    """Build reproducible Eq. (2) VC topology fitting the largest job across `days`."""
+    """Build a VC topology large enough for the biggest job across `days`."""
     gpus_per_node = int(config.get("gpus_per_node", 4))
     largest_gpus = 1
     for day in days:
@@ -226,9 +222,19 @@ def validate_config(config: dict) -> None:
     w = np.asarray(config["training_ensemble_weights"], dtype=float)
     if w.shape != (len(prefs),) or (w < 0).any() or w.sum() <= 0:
         raise ValueError("training_ensemble_weights must match preference count and sum > 0")
+    lr_schedule = str(config.get("lr_schedule", "constant"))
+    lr_min = float(config["lr_min"]) if config.get("lr_min") is not None else None
+    lr_total_ep = (
+        int(config["lr_total_episodes"])
+        if config.get("lr_total_episodes") is not None
+        else (int(config["iterations"]) if lr_schedule != "constant" else None)
+    )
     D3QNConfig(
         gamma=float(config["gamma"]),
         learning_rate=float(config["learning_rate"]),
+        lr_schedule=lr_schedule,
+        lr_min=lr_min,
+        lr_total_episodes=lr_total_ep,
         tau=float(config["tau"]),
         batch_size=int(config["batch_size"]),
         learning_starts=int(config["learning_starts"]),
@@ -246,11 +252,6 @@ def validate_config(config: dict) -> None:
     )
 
 
-# ---------------------------------------------------------------------------
-# Core Algorithm 1 Training Loop
-# ---------------------------------------------------------------------------
-
-
 def train_edrl(
     env_factories: dict[str, callable],
     train_days: list[str],
@@ -263,7 +264,7 @@ def train_edrl(
     verbose: bool = True,
     val_days: list[str] | None = None,
 ) -> dict:
-    """Run Algorithm 1 EDRL co-training with BatchedD3QNEnsemble (MPS / CPU)."""
+    """Train the 3-agent D3QN ensemble across episodes and save checkpoints."""
     validate_config(config)
     torch.set_num_threads(int(config.get("cpu_threads", 1)))
 
@@ -298,13 +299,26 @@ def train_edrl(
         heads=tuple(config["heads"]),
         batch_size=int(config["batch_size"]),
     )
+    lr_schedule = str(config.get("lr_schedule", "constant"))
+    lr_min = float(config["lr_min"]) if config.get("lr_min") is not None else None
+    lr_total_ep = (
+        int(config["lr_total_episodes"])
+        if config.get("lr_total_episodes") is not None
+        else (max_iterations if lr_schedule != "constant" else None)
+    )
     if verbose:
+        lr_desc = (
+            f"{config['learning_rate']}->{lr_min if lr_min is not None else 0.1 * float(config['learning_rate']):g} ({lr_schedule})"
+            if lr_schedule != "constant"
+            else f"{config['learning_rate']}"
+        )
         print(
             f"Device: {device_note} | state_dim={state_dim} ({config.get('state_mode', 'paper')}) | "
             f"reward_mode={config.get('reward_mode', 'paper')} | action_dim={action_dim} | "
             f"batch_size={config['batch_size']} | replay={config['replay_capacity']} | "
             f"loss={config.get('loss_type', 'mse')} | layer_norm={bool(config.get('layer_norm', False))} | "
-            f"lr={config['learning_rate']} | tau={config['tau']}",
+            f"lr={lr_desc} | eps={config['epsilon_start']}->{config['epsilon_min']} (*{config['epsilon_decay']}) | "
+            f"tau={config['tau']}",
             flush=True,
         )
 
@@ -326,6 +340,9 @@ def train_edrl(
             config=D3QNConfig(
                 gamma=float(config["gamma"]),
                 learning_rate=float(config["learning_rate"]),
+                lr_schedule=lr_schedule,
+                lr_min=lr_min,
+                lr_total_episodes=lr_total_ep,
                 tau=float(config["tau"]),
                 batch_size=int(config["batch_size"]),
                 learning_starts=int(config["learning_starts"]),
@@ -360,13 +377,19 @@ def train_edrl(
         write_json(run_dir / "configuration.json", config)
         write_json(run_dir / "topology.json", topology)
 
-    # Precompute June validation earliest_finish reference carbon for scale-free val scoring
+    # Prebuild validation envs & precompute earliest_finish reference carbon once
+    val_envs = {d: env_factories[d]() for d in val_days_list}
     val_ref_ce = None
     if val_days_list:
-        val_ef = [rollout(env_factories[d](), Heuristic("earliest_finish")) for d in val_days_list]
+        val_ef = [rollout(val_envs[d], Heuristic("earliest_finish")) for d in val_days_list]
         val_ref_ce = sum(m["cohort_carbon_kg"] for m in val_ef)
 
-    train_envs = {day: env_factories[day]() for day in train_days}
+    train_envs = {}
+    for day in train_days:
+        e = env_factories[day]()
+        if recorder is None and hasattr(e, "record_assignments"):
+            e.record_assignments = False
+        train_envs[day] = e
     day_queue: list[str] = []
     ef_reference: dict[str, float] = {}
     t0 = time.perf_counter()
@@ -383,26 +406,23 @@ def train_edrl(
         env = train_envs[day]
         state = env.reset()
         eps = ensemble.epsilon
+        cur_lr = ensemble.current_lr
         ep_losses = [[] for _ in range(ensemble.num_agents)]
 
         identity = None
+        snapshot_fn = None
         if recorder is not None:
             from .inspection import decision_snapshot
 
+            snapshot_fn = decision_snapshot
             identity = recorder.begin_episode(
                 env, "train", base_seed, iteration, day, total_steps
             )
 
-        # Algorithm 1 line 4: step through every job arrival (1 job = 1 step = 1 exact reward)
         while True:
             mask = env.mask()
-            before = None
-            if recorder is not None:
-                from .inspection import decision_snapshot
+            before = snapshot_fn(env, state, mask) if snapshot_fn is not None else None
 
-                before = decision_snapshot(env, state, mask)
-
-            # Algorithm 1 lines 5-6: W · Z(Q)^T (single batched pass) + epsilon-greedy
             explore = bool(action_rng.random() < eps)
             q_details = {} if (recorder is not None and not explore) else None
             if explore:
@@ -412,15 +432,12 @@ def train_edrl(
                     state, train_weights, mask, diagnostics=q_details
                 )
 
-            # Algorithm 1 line 7: take action, observe vector reward and next state
             next_state, vec_reward, done, _, info = env.step(action)
             total_steps += 1
             ensemble.steps += 1
 
-            # Update per-learner running reward statistics (Eq. 15)
             per_agent_p = ensemble.observe_reward(vec_reward)
 
-            # Algorithm 1 line 8: store transition directly (standard single-step Bellman)
             buffer.append(
                 state=state,
                 action=action,
@@ -443,7 +460,6 @@ def train_edrl(
                     q_details=q_details,
                 )
 
-            # Algorithm 1 lines 9-17: fused N-agent mini-batch update
             if total_steps % update_every == 0 and buffer.size >= ensemble.config.learning_starts:
                 losses = ensemble.learn(buffer)
                 if losses is not None:
@@ -454,7 +470,6 @@ def train_edrl(
             if done:
                 break
 
-        # Algorithm 1 line 21: epsilon <- max(epsilon_min, epsilon * epsilon_decay)
         ensemble.end_episode()
 
         ep_metrics = env.metrics()
@@ -476,6 +491,7 @@ def train_edrl(
             day=day,
             total_steps=total_steps,
             epsilon=eps,
+            learning_rate=cur_lr,
             cohort_carbon_kg=ep_metrics["cohort_carbon_kg"],
             ef_carbon_kg=ef_reference[day],
             carbon_ratio_vs_ef=carbon_ratio,
@@ -490,11 +506,18 @@ def train_edrl(
         )
         history.append(record)
 
-        # Periodic held-out validation (June) for best-model selection (zero test leakage!)
+        # Periodic held-out validation for best-model selection
         if val_days_list and (iteration % val_every == 0 or iteration == max_iterations):
-            inf_agents = [InferenceAgent(p, device=device) for p in ensemble.inference_payloads()]
-            val_policy = Ensemble(inf_agents, train_weights)
-            val_rows = [rollout(env_factories[d](), val_policy) for d in val_days_list]
+            val_rows = []
+            for d in val_days_list:
+                ve = val_envs[d]
+                st = ve.reset()
+                while True:
+                    act = ensemble.select_action(st, train_weights, ve.mask())
+                    st, _, dn, _, _ = ve.step(act)
+                    if dn:
+                        break
+                val_rows.append(ve.metrics())
             v_jobs = sum(r["jobs"] for r in val_rows)
             v_ce = float(sum(r["cohort_carbon_kg"] for r in val_rows))
             v_qos = float(sum(r["mean_qos"] * r["jobs"] for r in val_rows) / max(v_jobs, 1))
@@ -533,7 +556,7 @@ def train_edrl(
                     flush=True,
                 )
 
-        # Snapshot Pareto front at milestone iterations (lockstep batched sweep!)
+        # Save Pareto front snapshots at milestone iterations
         if iteration in snapshot_iters:
             inf_agents = [InferenceAgent(p, device=device) for p in ensemble.inference_payloads()]
             sched = EDRLScheduler(inf_agents, topology, dict(config=config), device=device)
@@ -543,7 +566,7 @@ def train_edrl(
         if verbose and (iteration == 1 or iteration % max(1, max_iterations // 20) == 0 or iteration == max_iterations):
             elapsed = time.perf_counter() - t0
             print(
-                f"[Iter {iteration:4d}/{max_iterations}] day={day} eps={eps:.3f} "
+                f"[Iter {iteration:4d}/{max_iterations}] day={day} eps={eps:.3f} lr={cur_lr:.2e} "
                 f"carbon={ep_metrics['cohort_carbon_kg']:.2f}kg "
                 f"QoS={ep_metrics['mean_qos']:.4f} "
                 f"actions={ep_metrics['action_counts']} ({elapsed:.1f}s)",
@@ -571,9 +594,14 @@ def train_edrl(
                     max_iterations=max_iterations,
                     total_steps=total_steps,
                     epsilon=ensemble.epsilon,
+                    learning_rate=ensemble.current_lr,
                     last_carbon_kg=ep_metrics["cohort_carbon_kg"],
                     last_qos=ep_metrics["mean_qos"],
-                    best_val_score=best_val_score if val_days_list else None,
+                    best_val_score=(
+                        best_val_score
+                        if (val_days_list and np.isfinite(best_val_score))
+                        else None
+                    ),
                     pid=os.getpid(),
                 ),
             )
@@ -591,7 +619,14 @@ def train_edrl(
         ),
     )
     write_json(run_dir / "training_history.json", history)
-    plot_convergence(history, run_dir / "convergence.png", title=f"EDRL Convergence ({'May Train' if len(train_days) > 1 else eval_day})")
+    conv_label = (
+        f"{train_days[0]} to {train_days[-1]}" if len(train_days) > 1 else eval_day
+    )
+    plot_convergence(
+        history,
+        run_dir / "convergence.png",
+        title=f"EDRL Convergence ({conv_label})",
+    )
 
     return dict(
         run_dir=str(run_dir),
@@ -603,11 +638,6 @@ def train_edrl(
         val_history=val_history,
         pareto_snapshots=pareto_snapshots,
     )
-
-
-# ---------------------------------------------------------------------------
-# Full CLI experiment runner
-# ---------------------------------------------------------------------------
 
 
 def run_experiment(args) -> dict:
@@ -630,6 +660,14 @@ def run_experiment(args) -> dict:
     if args.day:
         config["mode"] = "case_study"
         config["case_day"] = args.day
+    if getattr(args, "split_preset", None) == "option_b":
+        config["split_preset"] = "option_b"
+        config["train_days"] = list(OPTION_B_TRAIN_DAYS)
+        config["val_days"] = list(OPTION_B_VAL_DAYS)
+    elif getattr(args, "split_preset", None) == "may15_jun10":
+        config["split_preset"] = "may15_jun10"
+        config["train_days"] = list(MAY15_JUN10_TRAIN_DAYS)
+        config["val_days"] = list(OPTION_B_VAL_DAYS)
     if args.iterations is not None:
         config["iterations"] = int(args.iterations)
         # Auto-scale Pareto snapshots to fit custom iteration budget
@@ -661,6 +699,18 @@ def run_experiment(args) -> dict:
         config["max_total_defer"] = float(args.max_total_defer)
     if getattr(args, "min_defer_runtime", None) is not None:
         config["min_defer_runtime"] = float(args.min_defer_runtime)
+    if getattr(args, "learning_rate", None) is not None:
+        config["learning_rate"] = float(args.learning_rate)
+    if getattr(args, "lr_schedule", None) is not None:
+        config["lr_schedule"] = str(args.lr_schedule)
+    if getattr(args, "lr_min", None) is not None:
+        config["lr_min"] = float(args.lr_min)
+    if getattr(args, "epsilon_start", None) is not None:
+        config["epsilon_start"] = float(args.epsilon_start)
+    if getattr(args, "epsilon_min", None) is not None:
+        config["epsilon_min"] = float(args.epsilon_min)
+    if getattr(args, "epsilon_decay", None) is not None:
+        config["epsilon_decay"] = float(args.epsilon_decay)
     if args.smoke:
         config["iterations"] = min(int(config["iterations"]), 20)
         config["learning_starts"] = 64
@@ -695,14 +745,14 @@ def run_experiment(args) -> dict:
                 train_days = list(config["train_days"])
                 val_days = list(config.get("val_days", config.get("eval_days", [])))
                 test_days = list(config.get("test_days", []))
-                # Strict anti-leakage check: Train, Val, and Test must be pairwise disjoint
+                # Train, val, and test splits must not overlap
                 if set(train_days) & set(val_days) or set(train_days) & set(test_days) or set(val_days) & set(test_days):
                     raise ValueError("train_days, val_days, and test_days must be strictly disjoint")
                 eval_days = val_days
-                # Topology is frozen strictly from May train_days only (never peeks at June/July!)
+                # Size the VC topology using training days only
                 topology = make_topology(bundle, train_days, config)
 
-            # Note: test_days (July) are NOT even loaded into training env_factories!
+            # Test days are kept out of training/validation environments
             active_days = sorted(set(train_days) | set(val_days))
             env_factories = {
                 day: make_env_factory(bundle, day, topology, config)
@@ -786,7 +836,7 @@ def run_experiment(args) -> dict:
                             val_report["pooled_baselines"]["lowest_carbon"]["mean_qos"],
                         ),
                     },
-                    title="Pooled June Validation Pareto Front (Trained on May Only)",
+                    title=f"Pooled June Validation Pareto Front ({train_days[0]} to {train_days[-1]})",
                 )
                 reports = dict(validation=val_report)
 
@@ -810,7 +860,7 @@ def run_experiment(args) -> dict:
                         flush=True,
                     )
                 write_json(run_dir / "evaluation_report.json", reports)
-                print(f"\nStrict May->June training complete. Outputs in: {run_dir}")
+                print(f"\nMulti-day training complete ({train_days[0]}..{train_days[-1]} -> {len(val_days)}d val). Outputs in: {run_dir}")
                 return reports
 
             # Case-study mode evaluation & paper plots
@@ -908,12 +958,36 @@ def main():
     parser.add_argument("--update-every", type=int, default=None, help="Gradient update interval T")
     parser.add_argument("--batch-size", type=int, default=None, help="Mini-batch size per learner")
     parser.add_argument("--loss", default=None, choices=["huber", "mse"], help="TD loss function (default from config.json: huber; paper preset uses mse)")
-    parser.add_argument("--state-mode", default=None, choices=["paper", "paper_ci", "paper_ci_forecast", "paper_ci_window_forecast"], help="State mode: paper (11-dim), paper_ci (12-dim), paper_ci_forecast (12 + point CI deltas), or paper_ci_window_forecast (12 + job-window avg CI deltas)")
-    parser.add_argument("--reward-mode", default=None, choices=["paper", "additive_relative"], help="Reward mode: paper (Eq. 7/9/14 multiplicative) or additive_relative (linear lam_CE * rel_saving + lam_QoS * R_QoS)")
-    parser.add_argument("--defer-horizons", default=None, help="Comma-separated single-step DEFER horizons in seconds, e.g. '900,3600,10800,21600' (empty disables DEFER)")
+    parser.add_argument(
+        "--state-mode",
+        default=None,
+        choices=[
+            "paper",
+            "paper_ci",
+            "paper_ci_forecast",
+            "paper_ci_window_forecast",
+            "paper_ci_window_forecast_occ",
+            "paper_ci_window_effective",
+        ],
+        help="State mode: paper (11-dim), paper_ci (12-dim), paper_ci_forecast (12+H), paper_ci_window_forecast (12+H), paper_ci_window_forecast_occ (12+3H), or paper_ci_window_effective (12+H congestion-adjusted delta_eff)",
+    )
+    parser.add_argument(
+        "--reward-mode",
+        default=None,
+        choices=["paper", "additive_relative", "additive_energy_weighted"],
+        help="Reward mode: paper (Eq. 7/9/14 multiplicative), additive_relative (linear rel_saving + QoS), or additive_energy_weighted (rel_saving * ln(1 + GPU-h) + QoS)",
+    )
+    parser.add_argument("--defer-horizons", default=None, help="Comma-separated single-step DEFER horizons in seconds, e.g. '3600,10800,21600,43200,86400' (empty disables DEFER)")
     parser.add_argument("--max-total-defer", type=float, default=None, help="Maximum legal DEFER horizon in seconds (default 21600 = 6h)")
     parser.add_argument("--min-defer-runtime", type=float, default=None, help="Minimum job runtime (s) eligible for DEFER actions (default 3600 = 1h)")
+    parser.add_argument("--learning-rate", type=float, default=None, help="Initial Adam learning rate (default from config.json: 1e-4)")
+    parser.add_argument("--lr-schedule", default=None, choices=["constant", "cosine"], help="Learning-rate schedule across training episodes (constant or cosine)")
+    parser.add_argument("--lr-min", type=float, default=None, help="Minimum learning rate for cosine schedule (default: 0.1 * learning_rate)")
+    parser.add_argument("--epsilon-start", type=float, default=None, help="Initial exploration rate epsilon (default: 0.4)")
+    parser.add_argument("--epsilon-min", type=float, default=None, help="Minimum exploration rate floor (default from config.json: 0.1)")
+    parser.add_argument("--epsilon-decay", type=float, default=None, help="Per-episode exponential epsilon decay multiplier (default: 0.995)")
     parser.add_argument("--preset", default="m3pro", choices=["m3pro", "paper"], help="Hyperparameter preset: m3pro (stabilized 256-wide, B=512, Huber+LayerNorm) or paper (128-wide, B=128, MSE)")
+    parser.add_argument("--split-preset", default=None, choices=["may_only", "option_b", "may15_jun10"], help="Multi-day split preset: may_only (30d May), option_b (40d May2-Jun10), or may15_jun10 (27d May15-Jun10, 8d stratified Jun16-30 val)")
     parser.add_argument("--device", default=None, choices=["auto", "mps", "cpu", "cuda"], help="Compute device (default: auto benchmarks MPS vs CPU)")
     parser.add_argument("--smoke", action="store_true", help="Fast smoke run (20 iterations)")
     parser.add_argument("--resume", action="store_true", help="Resume from checkpoint.pt")

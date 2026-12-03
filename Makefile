@@ -5,12 +5,12 @@ RUN_PYTHON := $(if $(wildcard $(VENV_PYTHON)),$(VENV_PYTHON),$(PYTHON))
 
 DEVICE ?= cpu
 ITERATIONS ?= 1500
-MODEL ?= results/exp2_additive_forecast_alldefer/best_model.pt
+MODEL ?= results/exp7_effective_energy_48h/best_model.pt
 PYTHON_FILES := train.py schedule.py eda.py dashboard.py scripts src tests
 
 .DEFAULT_GOAL := help
 .PHONY: help install format format-check lint test check \
-	train-smoke train-baseline train-defer-6h train-defer-24h \
+	train-smoke train-baseline train-defer-6h train-defer-24h train-defer-48h \
 	eval-val eval-test dashboard inspect-demo
 
 help:
@@ -22,8 +22,9 @@ help:
 	@echo "make check            Run format-check, lint, and test"
 	@echo "make train-smoke      Run a quick 20-iteration training check"
 	@echo "make train-baseline   Train stabilized paper baseline (paper_ci, no defer)"
-	@echo "make train-defer-6h   Train 6h point-CI forecast + additive reward + defer"
-	@echo "make train-defer-24h  Train 24h job-window CI forecast + additive reward + defer"
+	@echo "make train-defer-6h   Train 6h forecast + additive reward + defer"
+	@echo "make train-defer-24h  Train 24h effective forecast + energy-weighted reward"
+	@echo "make train-defer-48h  Train 48h effective forecast + energy-weighted reward"
 	@echo "make eval-val         Freeze weights on June validation (MODEL=...)"
 	@echo "make eval-test        Evaluate frozen model on July test split (MODEL=...)"
 	@echo "make dashboard        Start the local Streamlit dashboard"
@@ -79,13 +80,38 @@ train-defer-6h:
 
 train-defer-24h:
 	"$(RUN_PYTHON)" -B train.py \
-		--run-id exp3_window_24h \
-		--state-mode paper_ci_window_forecast \
-		--reward-mode additive_relative \
-		--defer-horizons 900,3600,10800,21600,43200,86400 \
+		--run-id exp6_effective_energy_may15_1500 \
+		--split-preset may15_jun10 \
+		--state-mode paper_ci_window_effective \
+		--reward-mode additive_energy_weighted \
+		--defer-horizons 3600,10800,21600,43200,86400 \
 		--max-total-defer 86400 \
-		--min-defer-runtime 0 \
+		--min-defer-runtime 300 \
+		--epsilon-start 0.4 \
+		--epsilon-min 0.02 \
+		--epsilon-decay 0.9973 \
+		--learning-rate 1e-4 \
+		--lr-schedule cosine \
+		--lr-min 1e-5 \
 		--iterations "$(ITERATIONS)" \
+		--device "$(DEVICE)"
+
+train-defer-48h:
+	"$(RUN_PYTHON)" -B train.py \
+		--run-id exp7_effective_energy_48h \
+		--split-preset may15_jun10 \
+		--state-mode paper_ci_window_effective \
+		--reward-mode additive_energy_weighted \
+		--defer-horizons 3600,10800,21600,43200,86400,129600,172800 \
+		--max-total-defer 172800 \
+		--min-defer-runtime 300 \
+		--epsilon-start 0.4 \
+		--epsilon-min 0.02 \
+		--epsilon-decay 0.995 \
+		--learning-rate 1e-4 \
+		--lr-schedule cosine \
+		--lr-min 1e-5 \
+		--iterations 600 \
 		--device "$(DEVICE)"
 
 eval-val:

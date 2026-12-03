@@ -39,7 +39,6 @@ COLORS = {
 }
 
 
-# CORE: page layout and run selection
 def main():
     st.set_page_config(page_title="Scheduling inspector", page_icon="🔎", layout="wide")
     st.title("Scheduling inspector")
@@ -109,7 +108,6 @@ def main():
         st.error(f"Cannot read this run: {exc}")
 
 
-# CORE: training overview and episode playback
 @st.fragment(run_every=5)
 def overview(folder, phase, seed):
     """Refresh the lightweight overview, not the selected episode/action widgets."""
@@ -531,7 +529,6 @@ def episode_rewards(episode, position, key):
     )
 
 
-# MISCELLANEOUS: old summaries without action traces
 def legacy_view(folder):
     st.warning(
         "Legacy summary only: this run did not record every action. Queue playback and exact missing returns cannot be reconstructed."
@@ -589,7 +586,6 @@ def legacy_view(folder):
     st.json(summary)
 
 
-# MISCELLANEOUS: formatting, widgets, and episode cache
 def utc(value):
     """Format every simulated clock explicitly as UTC, not the browser timezone."""
     return datetime.fromtimestamp(value, timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")

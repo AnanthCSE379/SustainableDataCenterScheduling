@@ -76,9 +76,7 @@ ALGO_STYLES = {
 }
 
 
-# ---------------------------------------------------------------------------
-# Exact time-resolved GPU & carbon emission sweep helpers
-# ---------------------------------------------------------------------------
+# Time-resolved GPU and carbon emission sweep helpers
 
 
 def _weighted_interval_profile(
@@ -169,9 +167,7 @@ def gpu_hour_weighted_qos(jobs, waits_map: dict[int, float]) -> float:
     return float(num / max(den, 1e-9))
 
 
-# ---------------------------------------------------------------------------
-# Evaluation engine across all 10 algorithms & 4 days
-# ---------------------------------------------------------------------------
+# Evaluation across all algorithms and benchmark days
 
 
 def evaluate_all_on_day(
@@ -339,9 +335,7 @@ def evaluate_all_on_day(
     return rows, series, vc_energy_pct
 
 
-# ---------------------------------------------------------------------------
-# Table 2: Trained model parameter & hyperparameter comparison
-# ---------------------------------------------------------------------------
+# Model parameter and hyperparameter summary table
 
 
 def _count_params(model_path: Path) -> tuple[int, int]:
@@ -445,9 +439,7 @@ def build_model_comparison_table(weights_map: dict[str, list[float]]) -> list[di
     return table
 
 
-# ---------------------------------------------------------------------------
 # Plots
-# ---------------------------------------------------------------------------
 
 
 def _plot_2x2_timeseries(
@@ -667,9 +659,7 @@ def plot_heavy_wait_cdf(heavy_rows: list[dict], out_path: Path) -> None:
     plt.close(fig)
 
 
-# ---------------------------------------------------------------------------
-# Export CSVs & Formatted Markdown Report
-# ---------------------------------------------------------------------------
+# Export CSVs and markdown report
 
 
 def write_csv(path: Path, rows: list[dict], fieldnames: list[str]) -> None:

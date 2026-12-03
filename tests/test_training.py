@@ -42,7 +42,7 @@ class TestTrainingAndScheduling(unittest.TestCase):
         a_qos = _StubAgent([1.0, 1.0001], mu=0.0, sigma=2.0)
         mask = np.array([True, True])
         scores = combined_q([a_carbon, a_qos], [0.5, 0.5], np.zeros(5), mask)
-        # Carbon agent's real preference (+1.0 vs -1.0) MUST beat QoS agent's 5e-5 noise!
+        # Carbon agent preference (+1 vs -1) should beat QoS agent's tiny noise
         self.assertEqual(int(scores.argmax()), 0)
 
     def test_pareto_front_and_weight_grid(self):
@@ -148,7 +148,7 @@ class TestTrainingAndScheduling(unittest.TestCase):
             pareto_out = scheduler.evaluate_pareto(factory, resolution=0.5)
             self.assertGreaterEqual(len(pareto_out["pareto_front"]), 1)
 
-            # Verify lockstep batched Pareto metrics match sequential Ensemble rollouts exactly!
+            # Batched Pareto metrics should match sequential Ensemble rollouts
             for row in pareto_out["all_solutions"]:
                 seq_m = rollout(factory(), Ensemble(scheduler.agents, row["ensemble_weights"]))
                 self.assertAlmostEqual(row["cohort_carbon_kg"], seq_m["cohort_carbon_kg"], places=9)

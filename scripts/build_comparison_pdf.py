@@ -211,9 +211,7 @@ def build_pdf() -> None:
     total_pages = 16
 
     with PdfPages(PDF_PATH) as pdf:
-        # ====================================================================
-        # PAGE 1: Plain Title, Scope, Abbreviations & Metric Definitions
-        # ====================================================================
+        # Page 1: title, scope, abbreviations, and metric definitions
         fig = plt.figure(figsize=(11.0, 8.5), facecolor="white")
 
         fig.text(
@@ -308,9 +306,7 @@ def build_pdf() -> None:
         pdf.savefig(fig, dpi=200)
         plt.close(fig)
 
-        # ====================================================================
-        # PAGE 2: Table 1A — Overall 4-Day Summary (12,024 Jobs)
-        # ====================================================================
+        # Page 2: overall 4-day summary table
         fig = plt.figure(figsize=(11.0, 8.5), facecolor="white")
         _page_shell(fig, "Table 1A — Overall 4-Day Performance Summary", 2, total_pages)
 
@@ -379,9 +375,7 @@ def build_pdf() -> None:
         pdf.savefig(fig, dpi=200)
         plt.close(fig)
 
-        # ====================================================================
-        # PAGE 3: Table 1B (Part 1) — Mild (2021-06-29) & Light (2021-07-17)
-        # ====================================================================
+        # Page 3: mild (2021-06-29) and light (2021-07-17) tables
         fig = plt.figure(figsize=(11.0, 8.5), facecolor="white")
         _page_shell(fig, "Table 1B — Per-Day Performance Breakdown (Mild and Light Congestion)", 3, total_pages)
 
@@ -426,9 +420,7 @@ def build_pdf() -> None:
         pdf.savefig(fig, dpi=200)
         plt.close(fig)
 
-        # ====================================================================
-        # PAGE 4: Table 1B (Part 2) — Moderate (2021-07-14) & Heavy (2021-07-08)
-        # ====================================================================
+        # Page 4: moderate (2021-07-14) and heavy (2021-07-08) tables
         fig = plt.figure(figsize=(11.0, 8.5), facecolor="white")
         _page_shell(fig, "Table 1B — Per-Day Performance Breakdown (Moderate and Heavy Congestion)", 4, total_pages)
 
@@ -459,9 +451,7 @@ def build_pdf() -> None:
         pdf.savefig(fig, dpi=200)
         plt.close(fig)
 
-        # ====================================================================
-        # PAGE 5: Table 2 (Model Specifications) & Table 3 (Physical Rack Mapping)
-        # ====================================================================
+        # Page 5: model specs and rack mapping tables
         fig = plt.figure(figsize=(11.0, 8.5), facecolor="white")
         _page_shell(fig, "Table 2 & Table 3 — Model Specifications and Physical VC Mapping", 5, total_pages)
 
@@ -549,9 +539,7 @@ def build_pdf() -> None:
         pdf.savefig(fig, dpi=200)
         plt.close(fig)
 
-        # ====================================================================
-        # PAGES 6–12: Core Comparative Plots (Figs. 1–7)
-        # ====================================================================
+        # Pages 6-12: comparative plots (Figs. 1-7)
         plot_pages = [
             (
                 "Figure 1 — Multi-Day D3QN Training Stability Ablation",
@@ -607,9 +595,7 @@ def build_pdf() -> None:
         for offset, (hdr, ttl, sub, img_p, cap) in enumerate(plot_pages):
             _add_image_page(pdf, hdr, ttl, sub, img_p, cap, 6 + offset, total_pages)
 
-        # ====================================================================
-        # PAGES 13–16: Appendices A–D — Single-Day 3-Panel Breakdowns
-        # ====================================================================
+        # Pages 13-16: single-day 3-panel breakdowns
         appendix_days = [
             ("2021-06-29", "Appendix A — Single-Day 36-Hour Breakdown: Mild Congestion (2021-06-29)", "2,223 jobs, 14% average GPU utilization (June validation day)"),
             ("2021-07-17", "Appendix B — Single-Day 36-Hour Breakdown: Light Congestion (2021-07-17)", "2,657 jobs, 12% average GPU utilization (unseen July test day)"),

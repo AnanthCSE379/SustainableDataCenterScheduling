@@ -1,14 +1,4 @@
-"""Compact action traces and faithful, read-only scheduling inspection.
-
-The viewer never loads checkpoints, fits predictors, or starts workers. SQLite
-stores each episode's initial warm occupancy once and each job's reservation
-delta once, not a copy of all queues after every action. All clocks are UTC Unix
-seconds; durations are seconds, energy kWh, and carbon provisional kgCO2eq.
-
-Only the explicit --record-diagnostic command runs a bounded May heuristic.
-Training calls TraceRecorder directly; neither importing this module nor reading
-an existing trace runs a simulator. Schema version is independent of RL protocol.
-"""
+"""SQLite action trace recorder and read-only schedule reconstruction for the dashboard."""
 
 from contextlib import contextmanager
 import json
@@ -29,9 +19,8 @@ BRANCH_DTYPE = np.dtype(
 )
 
 
-# CORE: capture and record scheduling decisions
 def decision_snapshot(env, state=None, mask=None):
-    """Capture only the current decision, before step() advances the clock."""
+    """Capture the current job state before step() advances the clock."""
     job = env.jobs[env.cursor]
     legal = env.mask() if mask is None else np.asarray(mask, dtype=bool)
     waits = []
@@ -262,63 +251,9 @@ class TraceRecorder:
         )
         self.flush()
 
-    def mark_truncated(self, identity, reason):
-        """Keep the valid prefix and rejection reason; never invent completion metrics."""
-        self.connection.execute(
-            "UPDATE episodes SET status='truncated', summary=? WHERE id=?",
-            (pack({"reason": reason}), identity),
-        )
-        self.flush()
 
-    def watermark(self, phase, seed, iteration, episode, step):
-        """Latest-checkpoint cursor; flushing first prevents checkpoint-ahead-of-trace."""
-        self.flush()
-        return dict(
-            phase=phase, seed=seed, iteration=iteration, episode=episode, step=step
-        )
-
-    def reconcile(self, phase, seed, watermark):
-        """Remove only uncheckpointed crash suffixes, then validate the saved prefix.
-
-        This never prunes committed history for space. A checkpoint without a trace
-        cursor must not be relabeled as a fully instrumented historical run.
-        """
-        if watermark["phase"] != phase or watermark["seed"] != seed:
-            raise ValueError("Trace checkpoint phase/seed mismatch")
-        self.connection.execute(
-            "DELETE FROM actions WHERE phase=? AND seed=? AND iteration>?",
-            (phase, seed, watermark["iteration"]),
-        )
-        self.connection.execute(
-            "DELETE FROM episodes WHERE phase=? AND seed=? AND number>?",
-            (phase, seed, watermark["episode"]),
-        )
-        identity = episode_id(phase, seed, watermark["episode"])
-        count = self.connection.execute(
-            "SELECT count(*) FROM actions WHERE episode_id=?", (identity,)
-        ).fetchone()[0]
-        total, first, last = self.connection.execute(
-            "SELECT count(*),min(iteration),max(iteration) FROM actions WHERE phase=? AND seed=?",
-            (phase, seed),
-        ).fetchone()
-        if (
-            count != watermark["step"]
-            or total != watermark["iteration"]
-            or (total and (first != 1 or last != watermark["iteration"]))
-        ):
-            self.connection.rollback()
-            raise ValueError(
-                "Saved checkpoint has missing inspection actions; no fabricated resume"
-            )
-        self.connection.execute(
-            "UPDATE episodes SET status='partial', summary=NULL WHERE id=?", (identity,)
-        )
-        self.flush()
-
-
-# CORE: load an episode and reconstruct its queues
 def read_overview(path):
-    """Read episode totals without deserializing all action records or models."""
+    """Read episode summaries without loading per-step action rows."""
     with read_database(path) as connection:
         metadata = unpack(
             connection.execute("SELECT value FROM metadata WHERE key='run'").fetchone()[
@@ -510,9 +445,8 @@ def reconstruct(episode, step, clock="after_action"):
     )
 
 
-# MISCELLANEOUS: charts and saved-run discovery
 def action_counts(episode, step=None):
-    """Exact route histogram; an empty prefix is zeros, not the full episode."""
+    """Count actions taken up to `step` (or the whole episode)."""
     count = len(episode["initial"]["topology"]["node_counts"])
     rows = episode["actions"] if step is None else episode["actions"][:step]
     return np.bincount([row["action"] for row in rows], minlength=count)
@@ -619,10 +553,9 @@ def trace_size(folder):
     )
 
 
-# MISCELLANEOUS: SQLite access and trace encoding
 @contextmanager
 def read_database(path):
-    """Open an existing local database read-only; no schema migration or creation."""
+    """Open an existing trace database read-only."""
     path = Path(path).resolve()
     if not path.is_file():
         raise ValueError("This run has no action trace")
@@ -700,9 +633,8 @@ def json_default(value):
     raise TypeError(f"Unsupported trace value: {type(value).__name__}")
 
 
-# MISCELLANEOUS: standalone diagnostic
 def record_diagnostic(root, run_id="dashboard-demo"):
-    """Record one complete earliest-finish case for the Streamlit inspector."""
+    """Record one earliest-finish sample trace for the Streamlit dashboard."""
     import hashlib
     import shutil
     from .data import load_dataset

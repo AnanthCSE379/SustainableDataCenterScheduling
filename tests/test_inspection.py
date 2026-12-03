@@ -5,7 +5,6 @@ from __future__ import annotations
 from pathlib import Path
 import tempfile
 import unittest
-import numpy as np
 
 from src.inspection import (
     DATABASE,

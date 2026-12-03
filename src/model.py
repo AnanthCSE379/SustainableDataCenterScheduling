@@ -1,23 +1,4 @@
-"""Dueling Double Deep Q-Network (D3QN), Batched Ensemble, and Apple Silicon (MPS) support.
-
-Implements Wang et al., IEEE Transactions on Smart Grid, Vol. 17, No. 1, Jan. 2026:
-- Section III-A & IV-A: 3x128 shared ReLU trunk + 64-32 Value & Advantage heads
-- Eq. (11): Double DQN target y = r + gamma * Q_{w-}(s', argmax_{a'} Q_w(s', a'))
-- Eq. (12): Dueling Q(s,a) = V(s) + A(s,a) - mean_{a'} A(s,a')
-- Eq. (14)-(15): Per-learner multiplicative scalarization + running Z-score
-- Eq. (16) & Alg. 1 lines 5, 16: Per-learner Q-value running (mu, sigma) for Z(Q)
-- Alg. 1 line 14: MSE TD loss with Adam (lr=1e-4, gamma=0.99)
-- Alg. 1 line 15: Proper Polyak soft target update: target <- (1 - tau)*target + tau*online (tau=0.01)
-
-Apple Silicon (M3 Pro / Unified Memory) optimizations:
-- `BatchedD3QNEnsemble` stacks all N independent base agents into 3D batched
-  tensors executed via `torch.bmm` (3x fewer Metal/AMX kernel launches;
-  mathematically identical independent weights, gradients, Adam moments, and
-  replay samples per agent).
-- `resolve_device("auto")` detects MPS/CUDA and micro-benchmarks MPS vs CPU for
-  the exact configured network & batch size to pick the fastest device.
-- Contiguous PyTorch tensor `SharedReplayBuffer` minimizes host copy overhead.
-"""
+"""Dueling Double DQN (D3QN) agents, batched ensemble network, and replay buffer."""
 
 from __future__ import annotations
 
@@ -30,11 +11,6 @@ from torch import nn
 from torch.nn import functional as F
 
 from .rewards import RunningStats, scalarize
-
-
-# ---------------------------------------------------------------------------
-# Device selection (Apple Silicon MPS / CUDA / CPU auto-benchmark)
-# ---------------------------------------------------------------------------
 
 
 def mps_available() -> bool:
@@ -51,11 +27,10 @@ def resolve_device(
     heads: tuple[int, ...] = (64, 32),
     batch_size: int = 256,
 ) -> tuple[torch.device, str]:
-    """Resolve training device ('auto', 'mps', 'cuda', or 'cpu').
+    """Pick the training device ('auto', 'mps', 'cuda', or 'cpu').
 
-    In 'auto' mode on Apple Silicon (when MPS is available), runs a ~0.2s
-    micro-benchmark of the exact batched 3-agent D3QN update on MPS vs CPU
-    and selects whichever is genuinely faster for the configured batch/model size.
+    On Apple Silicon in 'auto' mode, benchmarks a short batched update on MPS vs CPU
+    and uses whichever is faster for this network and batch size.
     """
     req = str(requested).lower()
     if req == "cpu":
@@ -76,7 +51,7 @@ def resolve_device(
     if not mps_available():
         return torch.device("cpu"), "cpu (auto; MPS unavailable)"
 
-    # Benchmark exact batched ensemble update on MPS vs CPU (unified memory M-series)
+    # Time a short batched update on MPS vs CPU
     def _bench(dev: torch.device, iters: int = 25) -> float:
         net = BatchedDuelingNetwork(num_agents, state_dim, action_dim, hidden, heads).to(dev)
         tgt = BatchedDuelingNetwork(num_agents, state_dim, action_dim, hidden, heads).to(dev)
@@ -128,18 +103,16 @@ def resolve_device(
     )
 
 
-# ---------------------------------------------------------------------------
-# Configuration
-# ---------------------------------------------------------------------------
-
-
 @dataclass(frozen=True)
 class D3QNConfig:
-    """Hyperparameters matching Section IV-A (page 304) of Wang et al. (2026)."""
+    """Hyperparameters for D3QN training."""
 
     gamma: float = 0.99
     learning_rate: float = 1e-4
-    tau: float = 0.01  # Polyak soft update rate: target <- (1 - tau)*target + tau*online
+    lr_schedule: str = "constant"  # constant or cosine decay over lr_total_episodes
+    lr_min: float | None = None
+    lr_total_episodes: int | None = None
+    tau: float = 0.01  # soft target update rate
     batch_size: int = 256
     learning_starts: int = 500
     replay_capacity: int = 250_000
@@ -149,10 +122,10 @@ class D3QNConfig:
     hidden: tuple[int, ...] = (128, 128, 128)
     heads: tuple[int, ...] = (64, 32)
     max_grad_norm: float | None = 10.0
-    loss_type: str = "mse"  # "mse" (paper Alg. 1 line 14) or "huber" (Smooth-L1 stabilized)
+    loss_type: str = "mse"  # mse or huber
     huber_delta: float = 1.0
-    layer_norm: bool = False  # True adds LayerNorm before hidden ReLUs to prevent Q-drift
-    reward_mode: str = "paper"  # "paper" (Eq. 14 multiplicative) or "additive_relative" (linear)
+    layer_norm: bool = False  # add LayerNorm before hidden ReLUs
+    reward_mode: str = "paper"  # paper, additive_relative, or additive_energy_weighted
     input_scale: tuple[float, ...] | None = None
     seed: int = 0
 
@@ -161,6 +134,14 @@ class D3QNConfig:
             raise ValueError("gamma must be finite and in (0, 1]")
         if not (0.0 < self.learning_rate and np.isfinite(self.learning_rate)):
             raise ValueError("learning_rate must be positive and finite")
+        if self.lr_schedule not in ("constant", "cosine"):
+            raise ValueError(f"lr_schedule must be 'constant' or 'cosine', got {self.lr_schedule!r}")
+        if self.lr_min is not None and not (
+            0.0 < self.lr_min <= self.learning_rate and np.isfinite(self.lr_min)
+        ):
+            raise ValueError("lr_min must be finite and in (0, learning_rate]")
+        if self.lr_total_episodes is not None and int(self.lr_total_episodes) < 1:
+            raise ValueError("lr_total_episodes must be >= 1")
         if not (0.0 < self.tau <= 1.0 and np.isfinite(self.tau)):
             raise ValueError("tau must be finite and in (0, 1]")
         if not (1 <= self.batch_size <= self.learning_starts <= self.replay_capacity):
@@ -179,19 +160,14 @@ class D3QNConfig:
             raise ValueError(f"loss_type must be 'mse' or 'huber', got {self.loss_type!r}")
         if not (self.huber_delta > 0 and np.isfinite(self.huber_delta)):
             raise ValueError("huber_delta must be positive and finite")
-        if self.reward_mode not in ("paper", "additive_relative"):
+        if self.reward_mode not in ("paper", "additive_relative", "additive_energy_weighted"):
             raise ValueError(
-                f"reward_mode must be 'paper' or 'additive_relative', got {self.reward_mode!r}"
+                f"reward_mode must be 'paper', 'additive_relative', or 'additive_energy_weighted', got {self.reward_mode!r}"
             )
         if self.input_scale is not None:
             arr = np.asarray(self.input_scale, dtype=np.float64)
             if not np.isfinite(arr).all() or (arr <= 0).any():
                 raise ValueError("input_scale entries must be positive and finite")
-
-
-# ---------------------------------------------------------------------------
-# Single-agent Dueling Network & Double-DQN target (Eqs. 11-12)
-# ---------------------------------------------------------------------------
 
 
 def _build_mlp(
@@ -210,13 +186,7 @@ def _build_mlp(
 
 
 class DuelingNetwork(nn.Module):
-    """Dueling DQN network (Eq. 12 & Section IV-A).
-
-    Shared trunk: 3 hidden layers x 128 ReLU (with optional LayerNorm)
-    Value stream: 64 -> 32 -> 1
-    Advantage stream: 64 -> 32 -> |A|
-    Q(s, a) = V(s) + A(s, a) - mean_{a'} A(s, a')
-    """
+    """Dueling DQN network: shared MLP trunk split into Value and Advantage heads."""
 
     def __init__(
         self,
@@ -261,7 +231,7 @@ def double_target(
     terminated: torch.Tensor,
     gamma: float,
 ) -> torch.Tensor:
-    """Eq. (11) & Algorithm 1 line 13: masked Double-DQN target."""
+    """Compute masked Double-DQN bootstrap targets."""
     safe_masks = next_masks.clone()
     safe_masks[terminated] = True
     online_next_q = online(next_states).masked_fill(~safe_masks, -torch.inf)
@@ -271,13 +241,8 @@ def double_target(
     return rewards + gamma * next_q
 
 
-# ---------------------------------------------------------------------------
-# Batched N-Agent Dueling Network (Apple Silicon AMX / MPS fused bmm)
-# ---------------------------------------------------------------------------
-
-
 class BatchedLinear(nn.Module):
-    """N independent linear layers fused into one 3D batched matmul (torch.bmm)."""
+    """N independent linear layers run together via torch.bmm."""
 
     def __init__(self, num_agents: int, in_features: int, out_features: int):
         super().__init__()
@@ -300,7 +265,7 @@ class BatchedLinear(nn.Module):
 
 
 class BatchedLayerNorm(nn.Module):
-    """N strictly independent LayerNorm layers operating on (N, B, F) tensors."""
+    """N independent LayerNorm layers for (N, B, F) tensors."""
 
     def __init__(self, num_agents: int, normalized_shape: int, eps: float = 1e-5):
         super().__init__()
@@ -331,11 +296,7 @@ def _build_batched_mlp(
 
 
 class BatchedDuelingNetwork(nn.Module):
-    """N strictly independent DuelingNetworks executed in a single batched pass.
-
-    Input shape:  (N, B, state_dim)
-    Output shape: (N, B, action_dim)
-    """
+    """N independent DuelingNetworks run in a single (N, B, F) pass."""
 
     def __init__(
         self,
@@ -431,17 +392,8 @@ class BatchedDuelingNetwork(nn.Module):
         return net
 
 
-# ---------------------------------------------------------------------------
-# Contiguous PyTorch Replay Buffer (zero-copy tensor sampling in unified RAM)
-# ---------------------------------------------------------------------------
-
-
 class SharedReplayBuffer:
-    """Circular replay buffer storing transitions with 2-objective vector rewards (Alg. 1 line 8).
-
-    Backed by contiguous PyTorch tensors so sampling into CPU/MPS batches avoids
-    repeated NumPy-to-Torch conversions and utilizes unified memory efficiently.
-    """
+    """Circular replay buffer storing transitions with 2-objective vector rewards."""
 
     def __init__(self, capacity: int, state_dim: int, action_dim: int):
         self.capacity = int(capacity)
@@ -556,13 +508,8 @@ class SharedReplayBuffer:
         self.next_masks[:n] = torch.as_tensor(data["next_masks"], dtype=torch.bool)
 
 
-# ---------------------------------------------------------------------------
-# Single-agent D3QN (fully compatible with unit tests & standalone usage)
-# ---------------------------------------------------------------------------
-
-
 class D3QN:
-    """Single preference-weighted D3QN base agent (Section III-A & Alg. 1)."""
+    """Single preference-weighted D3QN agent."""
 
     def __init__(
         self,
@@ -599,6 +546,8 @@ class D3QN:
         ).to(self.device)
         self.target.load_state_dict(self.model.state_dict())
         self.target.requires_grad_(False)
+        self._online_params = list(self.model.parameters())
+        self._target_params = list(self.target.parameters())
 
         self.optimizer = torch.optim.Adam(
             self.model.parameters(), lr=self.config.learning_rate
@@ -618,8 +567,22 @@ class D3QN:
             self.config.epsilon_start * (self.config.epsilon_decay ** self.episodes),
         )
 
+    @property
+    def current_lr(self) -> float:
+        lr_max = float(self.config.learning_rate)
+        if self.config.lr_schedule == "constant":
+            return lr_max
+        lr_min = float(self.config.lr_min) if self.config.lr_min is not None else 0.1 * lr_max
+        total = max(1, int(self.config.lr_total_episodes or 1))
+        progress = min(1.0, float(self.episodes) / float(total))
+        return lr_min + 0.5 * (lr_max - lr_min) * (1.0 + math.cos(math.pi * progress))
+
     def end_episode(self) -> None:
         self.episodes += 1
+        if self.config.lr_schedule != "constant":
+            new_lr = self.current_lr
+            for pg in self.optimizer.param_groups:
+                pg["lr"] = new_lr
 
     def observe_reward(self, vector_reward: np.ndarray) -> float:
         p = float(scalarize(vector_reward, self.preference, reward_mode=self.config.reward_mode))
@@ -651,7 +614,7 @@ class D3QN:
 
         # Scalarize & standardize (Eq. 14/15 or additive linear) on device
         lam = torch.tensor(self.preference, dtype=torch.float32, device=self.device)
-        if self.config.reward_mode == "additive_relative":
+        if self.config.reward_mode in ("additive_relative", "additive_energy_weighted"):
             raw_p = torch.sum(batch["vector_rewards"] * lam[None, :], dim=1)
         else:
             raw_p = torch.prod(torch.pow(batch["vector_rewards"], lam[None, :]), dim=1)
@@ -767,21 +730,18 @@ class D3QN:
         agent.steps = int(data["steps"])
         agent.updates = int(data["updates"])
         agent.episodes = int(data["episodes"])
+        if agent.config.lr_schedule != "constant":
+            new_lr = agent.current_lr
+            for pg in agent.optimizer.param_groups:
+                pg["lr"] = new_lr
         return agent
 
 
-# ---------------------------------------------------------------------------
-# Batched N-Agent EDRL Ensemble (2.5x faster on CPU, MPS-accelerated on M3 Pro)
-# ---------------------------------------------------------------------------
-
-
 class BatchedD3QNEnsemble:
-    """Fused N-agent D3QN ensemble executing all learners in one batched kernel.
+    """N independent D3QN learners updated together in one batched forward/backward pass.
 
-    Strictly preserves Algorithm 1's independent weights, independent replay
-    mini-batches, independent Adam moments, independent reward stats (Eq. 15),
-    and independent Q-value stats (Alg. 1 line 16) for each agent n = 1..N.
-    Exports portable per-agent `InferenceAgent` / `D3QN` payloads.
+    Each agent keeps its own weights, replay samples, Adam moments, reward stats,
+    and Q-value stats, and exports standard per-agent inference payloads.
     """
 
     def __init__(
@@ -824,9 +784,9 @@ class BatchedD3QNEnsemble:
         ).to(self.device)
         self.target.load_state_dict(self.model.state_dict())
         self.target.requires_grad_(False)
+        self._online_params = list(self.model.parameters())
+        self._target_params = list(self.target.parameters())
 
-        # Keep a lightweight CPU shadow for single-state action selection when training on MPS
-        # (avoids Metal per-step launch latency on batch=1 while keeping training on MPS!)
         self.optimizer = torch.optim.Adam(
             self.model.parameters(), lr=config.learning_rate
         )
@@ -848,8 +808,22 @@ class BatchedD3QNEnsemble:
             self.config.epsilon_start * (self.config.epsilon_decay ** self.episodes),
         )
 
+    @property
+    def current_lr(self) -> float:
+        lr_max = float(self.config.learning_rate)
+        if self.config.lr_schedule == "constant":
+            return lr_max
+        lr_min = float(self.config.lr_min) if self.config.lr_min is not None else 0.1 * lr_max
+        total = max(1, int(self.config.lr_total_episodes or 1))
+        progress = min(1.0, float(self.episodes) / float(total))
+        return lr_min + 0.5 * (lr_max - lr_min) * (1.0 + math.cos(math.pi * progress))
+
     def end_episode(self) -> None:
         self.episodes += 1
+        if self.config.lr_schedule != "constant":
+            new_lr = self.current_lr
+            for pg in self.optimizer.param_groups:
+                pg["lr"] = new_lr
 
     def observe_reward(self, vector_reward: np.ndarray) -> list[float]:
         out = []
@@ -867,8 +841,13 @@ class BatchedD3QNEnsemble:
         mask: np.ndarray,
         diagnostics: dict | None = None,
     ) -> int:
-        """Algorithm 1 line 5 in ONE fused (N, 1, F) forward pass."""
-        s = torch.as_tensor(state, dtype=torch.float32, device=self.device)
+        """Pick the greedy action from z-scored ensemble Q-values."""
+        if isinstance(state, np.ndarray) and state.dtype == np.float32:
+            s = torch.from_numpy(state)
+            if self.device.type != "cpu":
+                s = s.to(self.device)
+        else:
+            s = torch.as_tensor(state, dtype=torch.float32, device=self.device)
         x = s.view(1, 1, self.state_dim).expand(self.num_agents, 1, self.state_dim)
         raw_q = self.model(x)[:, 0, :].cpu().numpy().astype(np.float64)  # (N, J)
 
@@ -898,22 +877,21 @@ class BatchedD3QNEnsemble:
         return int(masked_scores.argmax())
 
     def learn(self, buffer: SharedReplayBuffer) -> list[float] | None:
-        """Run one Algorithm 1 lines 10-16 update for all N learners simultaneously."""
+        """Run one TD update step for all N agents in parallel."""
         if buffer.size < self.config.learning_starts:
             return None
         batch = buffer.sample_multi_agent_tensors(
             self.config.batch_size, self.sample_rngs, device=self.device
         )
 
-        # Scalarize 2-objective reward -> shape (N, B)
-        if self.config.reward_mode == "additive_relative":
+        # Scalarize 2-objective rewards into (N, B)
+        if self.config.reward_mode in ("additive_relative", "additive_energy_weighted"):
             raw_p = torch.sum(batch["vector_rewards"] * self._pref_tensor[:, None, :], dim=2)
         else:
-            # Eq. (14): P_{i,n} = G^{lam_CE,n} * F^{lam_QoS,n}
             raw_p = torch.prod(
                 torch.pow(batch["vector_rewards"], self._pref_tensor[:, None, :]), dim=2
             )
-        # Eq. (15): per-learner running Z-score standardization
+        # Standardize each agent's scalar rewards with its running stats
         means = torch.tensor(
             [rs.mean for rs in self.reward_stats], dtype=torch.float32, device=self.device
         )[:, None]
@@ -922,30 +900,29 @@ class BatchedD3QNEnsemble:
             dtype=torch.float32,
             device=self.device,
         )[:, None]
-        rewards = (raw_p - means) / stds  # (N, B)
+        rewards = (raw_p - means) / stds
 
-        # Online Q(s, a) for all N learners in ONE batched pass -> (N, B)
-        q_all = self.model(batch["states"])  # (N, B, J)
+        q_all = self.model(batch["states"])
         predicted_q = q_all.gather(2, batch["actions"][:, :, None]).squeeze(2)
 
-        # Eq. (11) Double-DQN masked targets for all N learners simultaneously
+        # Double-DQN targets with action masking
         with torch.no_grad():
             term = batch["terminated"]
             safe_masks = batch["next_masks"].clone()
             safe_masks[term] = True
             next_online = self.model(batch["next_states"]).masked_fill(~safe_masks, -torch.inf)
-            next_actions = next_online.argmax(dim=2, keepdim=True)  # (N, B, 1)
+            next_actions = next_online.argmax(dim=2, keepdim=True)
             next_q = self.target(batch["next_states"]).gather(2, next_actions).squeeze(2)
             next_q = torch.where(term, torch.zeros_like(next_q), next_q)
             targets = rewards + self.config.gamma * next_q
 
-        # Per-agent TD loss summed across N agents (exact same gradient per agent as N separate backward calls!)
+        # Sum per-agent losses; weights are disjoint across agents so gradients stay independent
         if self.config.loss_type == "huber":
             per_agent_loss = F.smooth_l1_loss(
                 predicted_q, targets, beta=self.config.huber_delta, reduction="none"
-            ).mean(dim=1)  # (N,)
+            ).mean(dim=1)
         else:
-            per_agent_loss = torch.mean((predicted_q - targets) ** 2, dim=1)  # (N,)
+            per_agent_loss = torch.mean((predicted_q - targets) ** 2, dim=1)
         total_loss = per_agent_loss.sum()
         if not torch.isfinite(total_loss):
             raise FloatingPointError(
@@ -955,22 +932,23 @@ class BatchedD3QNEnsemble:
         self.optimizer.zero_grad(set_to_none=True)
         total_loss.backward()
         if self.config.max_grad_norm is not None:
-            # Clip each agent's gradient norm independently (no cross-agent coupling),
-            # fully vectorized: no per-parameter/per-agent host syncs.
+            # Clip each agent's gradient norm separately
             max_norm = float(self.config.max_grad_norm)
             grads = [p.grad for p in self.model.parameters() if p.grad is not None]
             sq = sum((g.reshape(self.num_agents, -1) ** 2).sum(dim=1) for g in grads)
-            scale = torch.clamp(max_norm / (torch.sqrt(sq) + 1e-6), max=1.0)  # (N,)
+            scale = torch.clamp(max_norm / (torch.sqrt(sq) + 1e-6), max=1.0)
             for g in grads:
                 g.mul_(scale.view(self.num_agents, *([1] * (g.dim() - 1))))
         self.optimizer.step()
 
-        # Algorithm 1 line 15: Polyak soft target update
+        # Soft target update
         with torch.no_grad():
-            for tgt_p, src_p in zip(self.target.parameters(), self.model.parameters()):
-                tgt_p.lerp_(src_p, self.config.tau)
+            if hasattr(torch, "_foreach_lerp_"):
+                torch._foreach_lerp_(self._target_params, self._online_params, self.config.tau)
+            else:
+                for tgt_p, src_p in zip(self._target_params, self._online_params):
+                    tgt_p.lerp_(src_p, self.config.tau)
 
-        # Algorithm 1 line 16: update each learner's Q-value mean & std
         pq_cpu = predicted_q.detach().cpu().numpy()
         for n in range(self.num_agents):
             self.q_stats[n].update(pq_cpu[n])
@@ -979,7 +957,7 @@ class BatchedD3QNEnsemble:
         return [float(x) for x in per_agent_loss.detach().cpu().tolist()]
 
     def inference_payloads(self) -> list[dict]:
-        """Export standard per-agent InferenceAgent payloads (100% CPU-portable)."""
+        """Export per-agent inference payloads on CPU."""
         online_dicts = self.model.to_single_state_dicts()
         cfg_dict = asdict(self.config)
         return [
@@ -1045,16 +1023,15 @@ class BatchedD3QNEnsemble:
         ens.steps = int(data["steps"])
         ens.updates = int(data["updates"])
         ens.episodes = int(data["episodes"])
+        if ens.config.lr_schedule != "constant":
+            new_lr = ens.current_lr
+            for pg in ens.optimizer.param_groups:
+                pg["lr"] = new_lr
         return ens
 
 
-# ---------------------------------------------------------------------------
-# Lightweight Inference Wrapper (CPU/MPS compatible)
-# ---------------------------------------------------------------------------
-
-
 class InferenceAgent:
-    """Lightweight inference-only wrapper preserving online weights and Q-stats."""
+    """Inference-only wrapper holding one agent's online network and Q-value stats."""
 
     def __init__(self, payload: dict, device: str | torch.device = "cpu"):
         self.state_dim = int(payload["state_dim"])

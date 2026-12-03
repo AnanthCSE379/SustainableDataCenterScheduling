@@ -1,21 +1,4 @@
-"""Data loading, strict dataset validation, and exact carbon/PUE integration.
-
-Implements workload tuples (Eq. 1) and carbon-intensity integration (Eq. 8)
-for Wang et al., "Multi-Objective Low-Carbon Scheduling Method for Data Centers
-Based on Ensemble Reinforcement Learning" (IEEE Trans. Smart Grid, Jan. 2026).
-
-Dataset audit & cleaning safeguards for CINECA Marconi100 + IT-NO carbon data:
-- Rejects PREEMPTED jobs (non-preemptive model), malformed timestamps/runtimes,
-  node-list mismatches, and inconsistent GPU requests (e.g., num_gpus_req > 4 * nodes).
-- Supports explicit GPU-request filtering (`requested_only`, `proxy_missing`,
-  `all_with_proxy`) so CPU-only (0-GPU) or missing-GPU rows are never silently
-  conflated with verified GPU requests.
-- Validates the IT-NO carbon CSV (single zone, zero nulls/duplicates, monotonic
-  5/15/30-min cadence) and wraps the final 24h diurnal cycle on extreme tails.
-- Supports optional trace power (`node_power_consumption` with empirical median
-  W/GPU fallback for missing short-job traces) and optional real 1-minute
-  facility PUE from `facility_power_*.parquet`.
-"""
+"""Job dataset loading, validation, and piecewise carbon/PUE integration."""
 
 from __future__ import annotations
 
@@ -29,40 +12,35 @@ import pandas as pd
 import pyarrow.parquet as pq
 
 
-# ---------------------------------------------------------------------------
-# Core data structures (Eq. 1)
-# ---------------------------------------------------------------------------
-
-
 @dataclass(frozen=True)
 class Request:
-    """Job submission attributes (Eq. 1: J_id, J_at, J_gpu, plus trace metadata)."""
+    """Job submission metadata."""
 
     job_id: int
-    submit: float  # J_at: submission timestamp, UTC Unix seconds
-    nodes: int  # allocated node count from trace
-    cores: int  # allocated core count from trace
-    gpus: int  # J_gpu: positive integer GPU count required
+    submit: float  # submission time in UTC Unix seconds
+    nodes: int
+    cores: int
+    gpus: int
     walltime: float  # requested time limit in seconds
-    gpu_source: str = "requested"  # "requested", "missing_gpu_proxy", "cpu_only_proxy"
+    gpu_source: str = "requested"  # requested, missing_gpu_proxy, or cpu_only_proxy
 
 
 @dataclass(frozen=True)
 class Outcome:
-    """Job execution properties (Eq. 1: J_L, plus historical trace timestamps)."""
+    """Job runtime and historical trace timestamps."""
 
-    runtime: float  # J_L: job length in seconds
-    original_start: float  # historical start time (UTC Unix seconds)
-    original_end: float  # historical end time (UTC Unix seconds)
+    runtime: float  # seconds
+    original_start: float
+    original_end: float
     state: str = "COMPLETED"
-    edges: np.ndarray | None = None  # optional trace power edges (seconds from start)
-    watts: np.ndarray | None = None  # optional trace power readings (W)
-    quality: str = "paper_600w"  # "paper_600w", "trace_provisional", "empirical_fallback"
+    edges: np.ndarray | None = None  # optional power trace timestamps (s from start)
+    watts: np.ndarray | None = None  # optional power readings (W)
+    quality: str = "paper_600w"
 
 
 @dataclass(frozen=True)
 class Job:
-    """One computational job tuple Job_i = (J_id, J_at, J_gpu, J_L) (Eq. 1)."""
+    """Paired job request and execution outcome."""
 
     request: Request
     outcome: Outcome
@@ -84,18 +62,8 @@ class Job:
         return self.outcome.runtime
 
 
-# ---------------------------------------------------------------------------
-# Carbon intensity curve Gamma(t) and optional PUE series
-# ---------------------------------------------------------------------------
-
-
 class Carbon:
-    """Regularly sampled grid carbon-intensity curve Gamma(t) in gCO2/kWh.
-
-    Uses exact piecewise-constant prefix-sum integration over the reporting
-    bins (5/15/30-minute intervals, matching Section IV-A's discrete summation
-    approximation of Eq. 8).
-    """
+    """Regularly sampled grid carbon intensity (gCO2/kWh) with prefix-sum integration."""
 
     def __init__(self, times, values):
         self.times = np.asarray(times, dtype=np.float64)
@@ -298,13 +266,8 @@ def derive_profile(values, start: float, runtime: float):
     )
 
 
-# ---------------------------------------------------------------------------
-# Dataset loading from M100 parquet tables + IT-NO carbon CSV
-# ---------------------------------------------------------------------------
-
-
 def timestamp(value: str) -> float:
-    """Convert a UTC date/datetime string such as '2021-05-01' into Unix seconds."""
+    """Convert a UTC date string like '2021-05-01' to Unix seconds."""
     return float(pd.Timestamp(value, tz="UTC").timestamp())
 
 
@@ -334,7 +297,7 @@ def read_pue(root: str | Path) -> PUESeries | None:
     df = pd.concat(frames, ignore_index=True)
     df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
     df = df.sort_values("timestamp").drop_duplicates(subset=["timestamp"])
-    # Physically valid PUE lies in [1.0, 3.0]; interpolate the ~0.2% missing readings
+    # Keep valid PUE values in [1.0, 3.0] and fill the few missing points
     pue_vals = pd.to_numeric(df["pue"], errors="coerce")
     pue_vals = pue_vals.where((pue_vals >= 1.0) & (pue_vals <= 3.0))
     pue_vals = pue_vals.interpolate(method="linear").bfill().ffill()
@@ -350,15 +313,10 @@ def resolve_gpu_demand(
     gpus_per_node: int = 4,
     gpu_filter: str = "requested_only",
 ) -> tuple[int | None, str]:
-    """Validate and resolve a job's GPU demand J_i^{gpu}.
+    """Validate and return (gpu_count, source_tag) for a job row.
 
-    Returns (gpu_count_or_None, category):
-    - Inconsistent requests (< 0, non-integer, or > num_nodes_alloc * gpus_per_node)
-      are ALWAYS rejected as (None, "inconsistent_gpu").
-    - `gpu_filter == "requested_only"`: keeps only verified positive GPU requests.
-    - `gpu_filter == "proxy_missing"`: keeps verified positive requests and proxies
-      missing (NaN) requests as num_nodes_alloc * gpus_per_node, skipping CPU-only (0).
-    - `gpu_filter == "all_with_proxy"`: proxies both missing and 0-GPU requests.
+    Rejects negative, non-integer, or oversized GPU counts as inconsistent.
+    gpu_filter controls whether missing or 0-GPU rows are skipped or proxied by node count.
     """
     if gpu_filter not in ("requested_only", "proxy_missing", "all_with_proxy"):
         raise ValueError(f"unknown gpu_filter: {gpu_filter}")
@@ -513,7 +471,7 @@ def load_dataset(
                     counts["malformed"] += 1
                     continue
 
-                # Record full physical cluster node inventory across valid rows
+                # Track all physical nodes seen in valid job rows
                 all_nodes.update(node_list)
 
                 gpus, gpu_source = resolve_gpu_demand(
@@ -564,7 +522,7 @@ def load_dataset(
                 )
                 jobs.append(Job(req, out))
 
-    # Populate missing trace power profiles with empirical median W/GPU (no sklearn needed)
+    # Fill missing trace power profiles with the median watts per GPU
     empirical_watts_per_gpu = (
         float(np.median(watts_per_gpu_samples)) if watts_per_gpu_samples else 300.0
     )
@@ -618,11 +576,10 @@ def load_dataset(
 
 
 def case_jobs(bundle: dict, day: str) -> tuple[list[Job], list[Job]]:
-    """Return (day_arrival_jobs, pre_day_warm_jobs) for a UTC date string.
+    """Return (day_arrivals, warm_jobs) for a UTC date string.
 
-    Matches Section II-B & IV-A:
-    - day_arrival_jobs: jobs arriving during [day 00:00 UTC, day+1 00:00 UTC).
-    - pre_day_warm_jobs: jobs that started before day 00:00 UTC and finish after it.
+    day_arrivals are jobs submitted during that 24h UTC day.
+    warm_jobs started before 00:00 UTC and are still running past midnight.
     """
     start = timestamp(day)
     end = start + 86400.0

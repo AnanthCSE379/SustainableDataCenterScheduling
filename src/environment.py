@@ -1,31 +1,18 @@
-"""Arrival-driven Virtual Cluster (VC) job scheduling environment.
-
-Implements Section II (Eqs. 1-9) of Wang et al., "Multi-Objective Low-Carbon
-Scheduling Method for Data Centers Based on Ensemble Reinforcement Learning"
-(IEEE Transactions on Smart Grid, Vol. 17, No. 1, Jan. 2026):
-
-- Eq. (1): Job_i = (J_i^{id}, J_i^{at}, J_i^{gpu}, J_i^{L})
-- Eq. (2): VC_j  = (VC_j^{id}, VC_j^{num}, VC_j^{CI}), VC_j^{CI} ~ U[1.0, 1.2]
-- Eq. (3): S_i   = [J_i^{at}, J_i^{gpu}, J_i^{L}, N_t^{VC_1}, ..., N_t^{VC_J}]
-- Eq. (4): A     = {VC_1^{id}, ..., VC_J^{id}} (capacity-feasible VCs; busy VCs
-           remain legal and queue jobs in non-preemptive FIFO order)
-- Eq. (5)-(7): QoS reward F(R_i^{QoS}) = 1 + J_i^L / (max_k T_{i,k}^{wait} + J_i^L)
-- Eq. (8)-(9): Carbon emission R_i^{CE} and G(R_i^{CE}) = 1 / (1 + ln(e + R_i^{CE}))
-- Eq. (13): step() returns vector reward (G(R_i^{CE}), F(R_i^{QoS}))
-"""
+"""Arrival-driven multi-VC GPU job scheduling environment."""
 
 from __future__ import annotations
 
 import bisect
 import copy
+import heapq
 import numpy as np
 
 from .data import Carbon, Job, PUESeries, gpu_branch_cost, profile_cost
 from .rewards import (
     actual_running_time,
+    additive_energy_weighted_reward_vector,
     additive_reward_vector,
     qos_reward,
-    reward_vector,
     scaled_carbon_reward,
     scaled_qos_reward,
 )
@@ -41,11 +28,10 @@ def virtual_topology(
     gpus_per_node: int = 4,
     node_labels: list[int] | None = None,
 ) -> dict:
-    """Partition cluster nodes into `count` virtual clusters (Eq. 2).
+    """Split cluster nodes into virtual clusters with carbon multipliers in [1.0, 1.2].
 
-    Ensures at least one VC has enough GPUs for the largest job in the workload,
-    splits remaining nodes evenly across the other VCs, and assigns each VC a
-    reproducible scaled carbon intensity factor VC_j^{CI} ~ Uniform[1.0, 1.2].
+    Makes sure at least one VC fits the largest job, divides the remaining nodes
+    evenly across the rest, and samples one multiplier per VC from Uniform[1.0, 1.2].
     """
     if count < 2:
         raise ValueError("virtual cluster count must be >= 2")
@@ -60,7 +46,7 @@ def virtual_topology(
     if capacity_nodes - min_nodes_for_largest < count - 1:
         raise ValueError("insufficient cluster capacity for requested VC count")
 
-    # If even split already fits the largest job, keep all VCs balanced!
+    # Keep all VCs even if the base split already fits the largest job
     base_even = capacity_nodes // count
     if base_even >= min_nodes_for_largest:
         node_counts = [
@@ -89,13 +75,10 @@ def virtual_topology(
 
 
 class SchedulingEnv:
-    """Paper-faithful arrival-driven multi-VC GPU job scheduling simulator.
+    """Arrival-driven GPU cluster simulator with virtual clusters and optional job deferral.
 
-    Each step assigns one arriving job to a capacity-feasible virtual cluster.
-    Inside the chosen VC, the job claims the J_i^{gpu} earliest-available
-    distinct GPUs in non-preemptive FIFO order.
-
-    Returns the 2-objective vector reward [G(R_i^{CE}), F(R_i^{QoS})] (Eq. 13).
+    Each step routes one arriving job to a VC (or defers it by a chosen horizon)
+    and returns a 2-objective vector reward [carbon_reward, qos_reward].
     """
 
     def __init__(
@@ -117,6 +100,7 @@ class SchedulingEnv:
         min_defer_runtime: float = 3600.0,
         allow_carbon_wrap: bool = True,
         pue: PUESeries | None = None,
+        record_assignments: bool = True,
     ):
         self.jobs = sorted(jobs, key=lambda j: (j.request.submit, j.request.job_id))
         if not self.jobs:
@@ -139,12 +123,20 @@ class SchedulingEnv:
         self.min_defer_runtime = float(min_defer_runtime)
         self.allow_carbon_wrap = bool(allow_carbon_wrap)
         self.pue = pue
+        self.record_assignments = bool(record_assignments)
 
         if self.power_mode not in ("paper", "trace"):
             raise ValueError(f"unknown power_mode: {self.power_mode}")
-        if self.state_mode not in ("paper", "paper_ci", "paper_ci_forecast", "paper_ci_window_forecast"):
+        if self.state_mode not in (
+            "paper",
+            "paper_ci",
+            "paper_ci_forecast",
+            "paper_ci_window_forecast",
+            "paper_ci_window_forecast_occ",
+            "paper_ci_window_effective",
+        ):
             raise ValueError(f"unknown state_mode: {self.state_mode}")
-        if self.reward_mode not in ("paper", "additive_relative"):
+        if self.reward_mode not in ("paper", "additive_relative", "additive_energy_weighted"):
             raise ValueError(f"unknown reward_mode: {self.reward_mode}")
         if self.gpu_power_watts <= 0 or not np.isfinite(self.gpu_power_watts):
             raise ValueError("gpu_power_watts must be positive and finite")
@@ -205,7 +197,7 @@ class SchedulingEnv:
             for v in range(self.num_vcs)
         ]
 
-        # Precompute initial warm-job occupancy & emissions (identical across resets!)
+        # Precompute warm occupancy and emissions once (reused on every reset)
         self.avg_vc_factor = float(
             np.sum(self.vc_capacities * self.factors) / max(float(np.sum(self.vc_capacities)), 1.0)
         )
@@ -214,11 +206,134 @@ class SchedulingEnv:
         self._initial_releases, self._warm_busy, self._warm_energy_kwh, self._warm_carbon_kg = (
             self._build_warm_state()
         )
+        # Precompute static VC lookups used on every step
+        self._vc_caps_list = [int(c) for c in self.vc_capacities]
+        self._vc_clean_order = sorted(
+            range(self.num_vcs), key=lambda v: (float(self.factors[v]), v)
+        )
+        # Track the cleanest quarter of VCs (e.g. top 2 of 8) for clean-VC occupancy
+        n_clean_vcs = max(1, self.num_vcs // 4)
+        self._clean_vc_indices = tuple(self._vc_clean_order[:n_clean_vcs])
+        self._is_clean_vc = tuple(v in self._clean_vc_indices for v in range(self.num_vcs))
+        self._total_gpus = float(self.vc_capacities.sum())
+        self._clean_vc_cap = float(sum(self.vc_capacities[v] for v in self._clean_vc_indices))
+        self._track_future_occ = self.state_mode in (
+            "paper_ci_window_forecast_occ",
+            "paper_ci_window_effective",
+        )
+        self._occ_bin_sec = 300.0  # 5-min exact GPU-second occupancy bins
+        self._occ_inv_all = 1.0 / max(self._occ_bin_sec * self._total_gpus, 1.0)
+        self._occ_inv_clean = 1.0 / max(self._occ_bin_sec * self._clean_vc_cap, 1.0)
+        self._defer_mask_true = np.array(
+            [bool(h <= self.max_total_defer + 1e-6) for h in self.defer_horizons],
+            dtype=bool,
+        )
+        self._defer_mask_false = np.zeros(len(self.defer_horizons), dtype=bool)
+        self._zero_mask = np.zeros(self.action_dim, dtype=bool)
+        init_busy = [0] * self.num_vcs
+        init_events: list[tuple[float, int, int]] = []
+        for vc in range(self.num_vcs):
+            for rel_end in self._initial_releases[vc]:
+                if rel_end > self.start:
+                    init_busy[vc] += 1
+                    init_events.append((float(rel_end), -1, vc))
+        heapq.heapify(init_events)
+        self._initial_busy_gpus = init_busy
+        self._initial_busy_events = init_events
+        if self._track_future_occ:
+            init_bins = int(round(168.0 * 3600.0 / self._occ_bin_sec))  # 7 days (16 KB)
+            self._initial_occ_all = np.zeros(init_bins, dtype=np.float64)
+            self._initial_occ_clean = np.zeros(init_bins, dtype=np.float64)
+            for vc in range(self.num_vcs):
+                rel = self._initial_releases[vc]
+                busy_rel = rel[rel > self.start]
+                if busy_rel.size:
+                    u_ends, cnts = np.unique(busy_rel, return_counts=True)
+                    is_clean = self._is_clean_vc[vc]
+                    for end_t, cnt in zip(u_ends, cnts):
+                        self._initial_occ_all, self._initial_occ_clean = self._add_occ_interval_arrays(
+                            self._initial_occ_all,
+                            self._initial_occ_clean,
+                            self.start,
+                            float(end_t),
+                            int(cnt),
+                            is_clean,
+                        )
+        else:
+            self._initial_occ_all = None
+            self._initial_occ_clean = None
         self.reset()
 
+    def clone_empty(self, record_assignments: bool | None = None) -> "SchedulingEnv":
+        """Create a reset sibling env sharing read-only precomputed tables (for Pareto sweeps)."""
+        clone = object.__new__(SchedulingEnv)
+        for attr in (
+            "jobs",
+            "carbon",
+            "capacity",
+            "start",
+            "arrivals_end",
+            "gpu_power_watts",
+            "power_mode",
+            "state_mode",
+            "reward_mode",
+            "defer_horizons",
+            "max_total_defer",
+            "min_defer_runtime",
+            "allow_carbon_wrap",
+            "pue",
+            "_forecast_horizons",
+            "topology",
+            "node_counts",
+            "gpus_per_node",
+            "factors",
+            "vc_capacities",
+            "num_vcs",
+            "warm_jobs",
+            "warm_bindings",
+            "_node_offsets",
+            "slot_nodes",
+            "avg_vc_factor",
+            "_ref_carbon_g",
+            "_window_forecast",
+            "_initial_releases",
+            "_warm_busy",
+            "_warm_energy_kwh",
+            "_warm_carbon_kg",
+            "_vc_caps_list",
+            "_vc_clean_order",
+            "_clean_vc_indices",
+            "_is_clean_vc",
+            "_total_gpus",
+            "_clean_vc_cap",
+            "_track_future_occ",
+            "_occ_bin_sec",
+            "_occ_inv_all",
+            "_occ_inv_clean",
+            "_defer_mask_true",
+            "_defer_mask_false",
+            "_zero_mask",
+            "_initial_busy_gpus",
+            "_initial_busy_events",
+            "_initial_occ_all",
+            "_initial_occ_clean",
+        ):
+            setattr(clone, attr, getattr(self, attr))
+        clone.record_assignments = (
+            self.record_assignments
+            if record_assignments is None
+            else bool(record_assignments)
+        )
+        clone.reset()
+        return clone
+
     def _build_window_forecast_table(self) -> np.ndarray | None:
-        """Precompute per-job [mean_ci_now, delta_win_h0, ...] for paper_ci_window_forecast."""
-        if self.state_mode != "paper_ci_window_forecast":
+        """Precompute per-job [mean_ci_now, delta_win_h0, ...] for window-forecast state modes."""
+        if self.state_mode not in (
+            "paper_ci_window_forecast",
+            "paper_ci_window_forecast_occ",
+            "paper_ci_window_effective",
+        ):
             return None
         n = len(self.jobs)
         starts = np.array([j.request.submit for j in self.jobs], dtype=np.float64)
@@ -244,8 +359,8 @@ class SchedulingEnv:
         return out
 
     def _build_ref_carbon_g(self) -> np.ndarray | None:
-        """Precompute immediate average-VC CO2 (g) per job for additive_relative rewards."""
-        if self.reward_mode != "additive_relative":
+        """Precompute immediate average-VC CO2 (g) per job for additive relative rewards."""
+        if self.reward_mode not in ("additive_relative", "additive_energy_weighted"):
             return None
         n = len(self.jobs)
         if self.power_mode == "paper":
@@ -366,6 +481,17 @@ class SchedulingEnv:
         self.slot_bookings: list[dict[int, list[tuple[float, float]]]] = [
             {} for _ in range(self.num_vcs)
         ]
+        self._busy_gpus: list[int] = list(self._initial_busy_gpus)
+        self._busy_events: list[tuple[float, int, int]] = list(self._initial_busy_events)
+        self._last_idle_time: float = self.start
+        self._busy_heap_valid: bool = True
+        if self._track_future_occ:
+            assert self._initial_occ_all is not None and self._initial_occ_clean is not None
+            self._occ_all: np.ndarray | None = self._initial_occ_all.copy()
+            self._occ_clean: np.ndarray | None = self._initial_occ_clean.copy()
+        else:
+            self._occ_all = None
+            self._occ_clean = None
         self.warm_busy = dict(self._warm_busy)
         self.warm_energy_kwh = self._warm_energy_kwh
         self.warm_carbon_kg = self._warm_carbon_kg
@@ -393,26 +519,146 @@ class SchedulingEnv:
 
     @property
     def state_dim(self) -> int:
-        if self.state_mode in ("paper_ci_forecast", "paper_ci_window_forecast"):
+        if self.state_mode == "paper_ci_window_forecast_occ":
+            return (3 + self.num_vcs) + 1 + 3 * len(self._forecast_horizons)
+        if self.state_mode in (
+            "paper_ci_forecast",
+            "paper_ci_window_forecast",
+            "paper_ci_window_effective",
+        ):
             return (3 + self.num_vcs) + 1 + len(self._forecast_horizons)
         return (3 + self.num_vcs) + (1 if self.state_mode == "paper_ci" else 0)
 
     def observation_scale(self) -> tuple[float, ...]:
-        """Static physical scale divisors so neural inputs stay O(1) without altering Eq. (3)."""
+        """Fixed divisors to keep state features roughly O(1) for the neural network."""
         scales = [
-            1.0,  # J_i^{at} in days [0, 1)
-            float(self.vc_capacities.max()),  # J_i^{gpu}
-            1.0,  # J_i^{L} in days
-            *[float(c) for c in self.vc_capacities],  # N_t^{VC_j}
+            1.0,  # arrival time in days [0, 1)
+            float(self.vc_capacities.max()),  # job GPU count
+            1.0,  # runtime in days
+            *[float(c) for c in self.vc_capacities],  # idle GPUs per VC
         ]
-        if self.state_mode in ("paper_ci", "paper_ci_forecast", "paper_ci_window_forecast"):
+        if self.state_mode in (
+            "paper_ci",
+            "paper_ci_forecast",
+            "paper_ci_window_forecast",
+            "paper_ci_window_forecast_occ",
+            "paper_ci_window_effective",
+        ):
             scales.append(500.0)
-        if self.state_mode in ("paper_ci_forecast", "paper_ci_window_forecast"):
-            scales.extend([0.25] * len(self._forecast_horizons))  # relative CI deltas
+        if self.state_mode in (
+            "paper_ci_forecast",
+            "paper_ci_window_forecast",
+            "paper_ci_window_forecast_occ",
+            "paper_ci_window_effective",
+        ):
+            scales.extend([0.25] * len(self._forecast_horizons))  # relative CI deltas / effective scores
+        if self.state_mode == "paper_ci_window_forecast_occ":
+            # Cluster-wide and clean-VC future occupancy fractions already bounded in [0, 1]
+            scales.extend([1.0] * (2 * len(self._forecast_horizons)))
         return tuple(scales)
 
-    def _idle_gpus_per_vc(self, now: float) -> list[float]:
-        """Count GPUs idle right now on each VC (future deferred reservations do not count as busy)."""
+    def _add_occ_interval_arrays(
+        self,
+        occ_all: np.ndarray,
+        occ_clean: np.ndarray,
+        st: float,
+        et: float,
+        gpus: int,
+        is_clean: bool,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Accumulate exact GPU-seconds of [st, et) into 5-min cluster & clean-VC bins."""
+        rel_s = max(0.0, st - self.start)
+        rel_e = max(0.0, et - self.start)
+        if rel_e <= rel_s or gpus <= 0:
+            return occ_all, occ_clean
+        bin_sec = self._occ_bin_sec
+        b0 = int(rel_s // bin_sec)
+        b1 = int(rel_e // bin_sec)
+        if b1 >= occ_all.size:
+            new_len = max(b1 + 1, occ_all.size * 2)
+            new_all = np.zeros(new_len, dtype=np.float64)
+            new_all[: occ_all.size] = occ_all
+            occ_all = new_all
+            new_clean = np.zeros(new_len, dtype=np.float64)
+            new_clean[: occ_clean.size] = occ_clean
+            occ_clean = new_clean
+        g_f = float(gpus)
+        if b0 == b1:
+            val = g_f * (rel_e - rel_s)
+            occ_all[b0] += val
+            if is_clean:
+                occ_clean[b0] += val
+        else:
+            first_val = g_f * ((b0 + 1) * bin_sec - rel_s)
+            occ_all[b0] += first_val
+            if is_clean:
+                occ_clean[b0] += first_val
+            if b1 > b0 + 1:
+                full_val = g_f * bin_sec
+                occ_all[b0 + 1 : b1] += full_val
+                if is_clean:
+                    occ_clean[b0 + 1 : b1] += full_val
+            rem = rel_e - b1 * bin_sec
+            if rem > 0.0:
+                last_val = g_f * rem
+                occ_all[b1] += last_val
+                if is_clean:
+                    occ_clean[b1] += last_val
+        return occ_all, occ_clean
+
+    def _record_occ_commit(self, vc: int, starts: np.ndarray, ends: np.ndarray) -> None:
+        """Update O(1) future occupancy bins for committed GPU branches on `vc`."""
+        occ_all = self._occ_all
+        occ_clean = self._occ_clean
+        assert occ_all is not None and occ_clean is not None
+        is_clean = self._is_clean_vc[vc]
+        n_br = int(starts.size)
+        if n_br == 0:
+            return
+        # Fast path (~99% of jobs): all GPU branches start & end together
+        st0 = float(starts[0])
+        et0 = float(ends[0])
+        if n_br == 1 or (float(starts.min()) == st0 and float(starts.max()) == st0):
+            occ_all, occ_clean = self._add_occ_interval_arrays(
+                occ_all, occ_clean, st0, et0, n_br, is_clean
+            )
+        else:
+            u_st, cnts = np.unique(starts, return_counts=True)
+            runtime = et0 - st0
+            for st_u, cnt in zip(u_st, cnts):
+                st_f = float(st_u)
+                occ_all, occ_clean = self._add_occ_interval_arrays(
+                    occ_all, occ_clean, st_f, st_f + runtime, int(cnt), is_clean
+                )
+        self._occ_all = occ_all
+        self._occ_clean = occ_clean
+
+    def _future_occupancy_features(self, now: float) -> list[float]:
+        """Return [cluster_occ(now+h)..., clean_vc_occ(now+h)...] in [0, 1] in O(1)."""
+        occ_all = self._occ_all
+        occ_clean = self._occ_clean
+        assert occ_all is not None and occ_clean is not None
+        occ_len = occ_all.size
+        bin_sec = self._occ_bin_sec
+        inv_all = self._occ_inv_all
+        inv_clean = self._occ_inv_clean
+        base = now - self.start
+        clus_vals: list[float] = []
+        clean_vals: list[float] = []
+        for h in self._forecast_horizons:
+            b = int((base + h) // bin_sec)
+            if 0 <= b < occ_len:
+                c_v = float(occ_all[b]) * inv_all
+                cl_v = float(occ_clean[b]) * inv_clean
+                clus_vals.append(1.0 if c_v > 1.0 else c_v)
+                clean_vals.append(1.0 if cl_v > 1.0 else cl_v)
+            else:
+                clus_vals.append(0.0)
+                clean_vals.append(0.0)
+        return clus_vals + clean_vals
+
+    def _idle_gpus_per_vc_bruteforce(self, now: float) -> list[float]:
+        """Exact O(N_booked) fallback scan for arbitrary/non-monotonic timestamps."""
         idle_counts: list[float] = []
         for vc in range(self.num_vcs):
             rel = self.releases[vc]
@@ -426,6 +672,18 @@ class SchedulingEnv:
                             cnt += 1
             idle_counts.append(float(cnt))
         return idle_counts
+
+    def _idle_gpus_per_vc(self, now: float) -> list[float]:
+        """Count GPUs idle right now on each VC in amortized O(1) via event min-heap."""
+        if not self._busy_heap_valid or now < self._last_idle_time:
+            return self._idle_gpus_per_vc_bruteforce(now)
+        events = self._busy_events
+        busy = self._busy_gpus
+        while events and events[0][0] <= now:
+            _, delta, vc = heapq.heappop(events)
+            busy[vc] += delta
+        self._last_idle_time = now
+        return [float(cap - b) for cap, b in zip(self._vc_caps_list, busy)]
 
     def observation(self) -> np.ndarray:
         """Build state vector (paper, paper_ci, paper_ci_forecast, or paper_ci_window_forecast)."""
@@ -448,12 +706,18 @@ class SchedulingEnv:
                 for h in self._forecast_horizons:
                     ci_fut = self.carbon.at(now + h, allow_wrap=self.allow_carbon_wrap)
                     vec.append((ci_fut - ci_now) / denom)
-        elif self.state_mode == "paper_ci_window_forecast":
+        elif self.state_mode in (
+            "paper_ci_window_forecast",
+            "paper_ci_window_forecast_occ",
+            "paper_ci_window_effective",
+        ):
             if (
                 self._window_forecast is not None
                 and abs(now - job.request.submit) <= 1e-6
             ):
-                vec.extend(self._window_forecast[self.cursor].tolist())
+                wf = self._window_forecast[self.cursor].tolist()
+                base_mean = wf[0]
+                d_wins = wf[1:]
             else:
                 hours = job.runtime / 3600.0
                 base_mean = (
@@ -465,7 +729,7 @@ class SchedulingEnv:
                     / hours
                 )
                 denom = max(base_mean, 1.0)
-                vec.append(base_mean)
+                d_wins = []
                 for h in self._forecast_horizons:
                     fut_mean = (
                         float(
@@ -477,7 +741,18 @@ class SchedulingEnv:
                         )
                         / hours
                     )
-                    vec.append((fut_mean - base_mean) / denom)
+                    d_wins.append((fut_mean - base_mean) / denom)
+            vec.append(base_mean)
+            if self.state_mode == "paper_ci_window_effective":
+                occ_feats = self._future_occupancy_features(now)
+                nh = len(self._forecast_horizons)
+                for i in range(nh):
+                    occ_i = 0.5 * (occ_feats[i] + occ_feats[nh + i])
+                    vec.append(d_wins[i] + 0.20 * (occ_i * occ_i))
+            else:
+                vec.extend(d_wins)
+                if self._track_future_occ:
+                    vec.extend(self._future_occupancy_features(now))
         return np.asarray(vec, dtype=np.float32)
 
     def mask(self) -> np.ndarray:
@@ -488,21 +763,17 @@ class SchedulingEnv:
         job.runtime >= min_defer_runtime and h <= max_total_defer.
         """
         if self.cursor >= len(self.jobs):
-            return np.zeros(self.action_dim, dtype=bool)
+            return self._zero_mask.copy()
         job = self.jobs[self.cursor]
         vc_mask = self.vc_capacities >= job.gpus
         if not self.defer_horizons:
             return vc_mask
-
-        can_defer_job = job.runtime >= self.min_defer_runtime
-        defer_mask = np.array(
-            [
-                bool(can_defer_job and (h <= self.max_total_defer + 1e-6))
-                for h in self.defer_horizons
-            ],
-            dtype=bool,
+        defer_mask = (
+            self._defer_mask_true
+            if job.runtime >= self.min_defer_runtime
+            else self._defer_mask_false
         )
-        return np.concatenate([vc_mask, defer_mask])
+        return np.concatenate((vc_mask, defer_mask))
 
     @staticmethod
     def _earliest_gap_start(
@@ -540,7 +811,8 @@ class SchedulingEnv:
 
         starts_all = np.maximum(earliest_allowed, rel)
         for s, ivs in bookings.items():
-            starts_all[s] = self._earliest_gap_start(ivs, earliest_allowed, runtime)
+            if rel[s] > earliest_allowed:
+                starts_all[s] = self._earliest_gap_start(ivs, earliest_allowed, runtime)
         if demand == 1:
             chosen = np.array([int(np.argmin(starts_all))], dtype=np.int64)
         else:
@@ -573,15 +845,20 @@ class SchedulingEnv:
         horizon = self.defer_horizons[action - self.num_vcs]
         earliest = max(job.request.submit, self.time) + horizon
 
+        earliest_r = round(float(earliest), 6)
         best_key = None
         best_res = None
-        for vc in range(self.num_vcs):
+        for vc in self._vc_clean_order:
             if self.vc_capacities[vc] < job.gpus:
                 continue
             chosen, starts, ends = self._preview_vc(vc, earliest)
             # Round start times to 1e-6 so floating-point noise never breaks clean-VC ties
+            s_max_r = round(float(starts.max()), 6)
+            if s_max_r <= earliest_r:
+                # Starts right at target time on the cleanest feasible VC
+                return (vc, chosen, starts, ends)
             key = (
-                round(float(starts.max()), 6),
+                s_max_r,
                 round(float(starts.mean()), 6),
                 float(self.factors[vc]),
                 vc,
@@ -603,10 +880,22 @@ class SchedulingEnv:
         """Commit non-overlapping [start, end] bookings onto `vc`, preserving usable gaps."""
         rel = self.releases[vc]
         bookings = self.slot_bookings[vc]
+        heap_valid = self._busy_heap_valid
+        last_t = self._last_idle_time
+        busy = self._busy_gpus
+        events = self._busy_events
+        heappush = heapq.heappush
         for s_raw, st_raw, et_raw in zip(chosen, starts, ends):
             s = int(s_raw)
             st = float(st_raw)
             et = float(et_raw)
+            if heap_valid:
+                if st <= last_t < et:
+                    busy[vc] += 1
+                    heappush(events, (et, -1, vc))
+                elif st > last_t:
+                    heappush(events, (st, 1, vc))
+                    heappush(events, (et, -1, vc))
             if s in bookings:
                 ivs = bookings[s]
                 bisect.insort(ivs, (st, et))
@@ -639,13 +928,11 @@ class SchedulingEnv:
                     rel[s] = et
                 else:
                     rel[s] = max(cur_rel, et)
+        if self._track_future_occ:
+            self._record_occ_commit(vc, starts, ends)
 
     def step(self, action: int):
-        """Execute immediate VC placement (0..num_vcs-1) or single-step DEFER (num_vcs..action_dim-1).
-
-        Every job is decided in strictly one step and yields one exact vector reward,
-        preserving standard single-step Bellman credit assignment.
-        """
+        """Schedule the current job immediately on a VC or defer it by one horizon."""
         action = int(action)
         if not (0 <= action < self.action_dim) or not self.mask()[action]:
             raise ValueError(f"illegal action {action} for job {self.jobs[self.cursor].job_id}")
@@ -671,27 +958,28 @@ class SchedulingEnv:
         if float(ends.max()) > self.carbon.end:
             self.carbon_extrapolated = True
 
-        # Record concrete per-GPU placements (wait counts from original submit time!)
+        # Record per-GPU placements (wait is measured from original submit time)
         self.routes[req.job_id] = vc_id
         self.starts[req.job_id] = float(starts.min())
         self.ends[req.job_id] = float(ends.max())
         max_wait = float(starts.max() - req.submit)
         self.waits[req.job_id] = max_wait
 
-        slot_nodes_vc = self.slot_nodes[vc_id]
-        self.assignments[req.job_id] = [
-            (
-                int(slot_nodes_vc[s]),
-                int(s % self.gpus_per_node),
-                float(st),
-                float(et),
-            )
-            for s, st, et in zip(chosen, starts, ends)
-        ]
-        self.vc_slot_assignments[req.job_id] = [
-            (vc_id, int(s), float(st), float(et))
-            for s, st, et in zip(chosen, starts, ends)
-        ]
+        if self.record_assignments:
+            slot_nodes_vc = self.slot_nodes[vc_id]
+            self.assignments[req.job_id] = [
+                (
+                    int(slot_nodes_vc[s]),
+                    int(s % self.gpus_per_node),
+                    float(st),
+                    float(et),
+                )
+                for s, st, et in zip(chosen, starts, ends)
+            ]
+            self.vc_slot_assignments[req.job_id] = [
+                (vc_id, int(s), float(st), float(et))
+                for s, st, et in zip(chosen, starts, ends)
+            ]
 
         # Eq. (5)-(6): exact paper QoS (always tracked for evaluation)
         j_t = actual_running_time(max_wait, job.runtime)
@@ -726,10 +1014,18 @@ class SchedulingEnv:
             )
             r_ce = base_g * float(self.factors[vc_id])
 
-        # Compute 2-objective vector reward (paper Eq. 7/9 or additive_relative same-scale)
+        # Compute 2-objective vector reward (paper Eq. 7/9, additive_relative, or additive_energy_weighted)
         if self.reward_mode == "additive_relative":
             assert self._ref_carbon_g is not None
             vec64 = additive_reward_vector(r_ce, float(self._ref_carbon_g[job_idx]), r_qos)
+            r_c_out, r_q_out = float(vec64[0]), float(vec64[1])
+            vec_r = vec64.astype(np.float32)
+        elif self.reward_mode == "additive_energy_weighted":
+            assert self._ref_carbon_g is not None
+            gpu_hours = float(job.gpus) * (float(job.runtime) / 3600.0)
+            vec64 = additive_energy_weighted_reward_vector(
+                r_ce, float(self._ref_carbon_g[job_idx]), r_qos, gpu_hours
+            )
             r_c_out, r_q_out = float(vec64[0]), float(vec64[1])
             vec_r = vec64.astype(np.float32)
         else:
@@ -896,9 +1192,10 @@ class SchedulingEnv:
             carbon_intensity=ci,
         )
 
-    def metrics(self) -> dict:
-        """Verify completed schedule and return comprehensive metrics."""
-        self.verify_schedule()
+    def metrics(self, verify: bool | None = None) -> dict:
+        """Verify the finished schedule (when enabled) and return summary metrics."""
+        if self.record_assignments if verify is None else verify:
+            self.verify_schedule()
         waits = np.array([self.waits[j.job_id] for j in self.jobs], dtype=np.float64)
         qoses = np.array([self.job_qos[j.job_id] for j in self.jobs], dtype=np.float64)
         carbons_g = np.array(
@@ -963,6 +1260,8 @@ class SchedulingEnv:
             cohort_carbon_g=self.cohort_carbon_g,
             action_counts=self.action_counts.copy(),
             carbon_extrapolated=self.carbon_extrapolated,
+            occ_all=self._occ_all.copy() if self._occ_all is not None else None,
+            occ_clean=self._occ_clean.copy() if self._occ_clean is not None else None,
         )
 
     def load_state_dict(self, snap: dict) -> None:
@@ -991,3 +1290,19 @@ class SchedulingEnv:
         self.cohort_carbon_g = float(snap["cohort_carbon_g"])
         self.action_counts = np.array(snap["action_counts"], dtype=np.int64)
         self.carbon_extrapolated = bool(snap["carbon_extrapolated"])
+        self._busy_heap_valid = False
+        if self._track_future_occ:
+            if snap.get("occ_all") is not None and snap.get("occ_clean") is not None:
+                self._occ_all = np.array(snap["occ_all"], dtype=np.float64)
+                self._occ_clean = np.array(snap["occ_clean"], dtype=np.float64)
+            else:
+                assert self._initial_occ_all is not None and self._initial_occ_clean is not None
+                occ_all = self._initial_occ_all.copy()
+                occ_clean = self._initial_occ_clean.copy()
+                for branches in self.vc_slot_assignments.values():
+                    for b_vc, _, b_st, b_et in branches:
+                        occ_all, occ_clean = self._add_occ_interval_arrays(
+                            occ_all, occ_clean, b_st, b_et, 1, self._is_clean_vc[b_vc]
+                        )
+                self._occ_all = occ_all
+                self._occ_clean = occ_clean

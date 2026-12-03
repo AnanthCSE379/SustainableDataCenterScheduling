@@ -1,33 +1,18 @@
-"""Ensemble action selection, post-training scheduling, Pareto analysis, and plots.
-
-Implements:
-- Algorithm 1 line 5: a_i = argmax_{a in legal} W · Z(Q)^T using per-learner
-  running (mu, sigma) from Algorithm 1 line 16 (zero noise amplification on
-  indifferent states; matches training and post-training inference identically).
-- Post-training EDRLScheduler: load a trained model and schedule any day cleanly
-  with verified non-overlapping GPU assignments, full Pareto sweep, and
-  comparison against real-world logs and greedy baselines.
-- Paper Figures 4, 5, and 6 plotting utilities.
-"""
+"""Ensemble action selection, evaluation helpers, Pareto sweeps, and plots."""
 
 from __future__ import annotations
 
 import csv
-import json
+import multiprocessing as mp
 from pathlib import Path
 import tempfile
 import os
 import numpy as np
 import torch
 
-from .data import gpu_branch_cost, profile_cost, timestamp
+from .data import Carbon, gpu_branch_cost, profile_cost, timestamp
 from .environment import PROTOCOL, SchedulingEnv
 from .model import BatchedDuelingNetwork, InferenceAgent
-
-
-# ---------------------------------------------------------------------------
-# Ensemble action combination (Algorithm 1 line 5 & line 16)
-# ---------------------------------------------------------------------------
 
 
 def combined_q(
@@ -37,13 +22,7 @@ def combined_q(
     mask: np.ndarray,
     diagnostics: dict | None = None,
 ) -> np.ndarray:
-    """Return float64[J] ensemble scores W · Z(Q)^T; illegal VCs get -inf.
-
-    Each agent standardizes its Q-values using its own tracked running
-    (mu_{Q,n}, sigma_{Q,n}) (Algorithm 1 line 16), avoiding the noise
-    amplification bug of per-state across-action Z-scoring when an agent is
-    indifferent between idle VCs.
-    """
+    """Combine z-scored agent Q-values using weights; masked actions get -inf."""
     w = np.asarray(weights, dtype=np.float64)
     mask_arr = np.asarray(mask, dtype=bool)
     if (
@@ -161,11 +140,6 @@ def rollout(
     return tuple(out)
 
 
-# ---------------------------------------------------------------------------
-# Historical real-world log benchmark (Section IV-C)
-# ---------------------------------------------------------------------------
-
-
 def historical_log_baseline(
     bundle: dict,
     day: str,
@@ -174,11 +148,7 @@ def historical_log_baseline(
     power_mode: str = "paper",
     profile_hours: float = 36.0,
 ) -> tuple[dict, dict[str, np.ndarray]]:
-    """Evaluate the historical real-world log schedule on the same day cohort.
-
-    Computes both summary metrics (carbon kg, mean QoS, mean wait) and the
-    36-hour running GPU profile for Fig. 5 comparison.
-    """
+    """Score the original Marconi100 log timestamps on one day and return metrics + GPU profile."""
     from .data import case_jobs
 
     start = timestamp(day)
@@ -282,13 +252,8 @@ def historical_log_baseline(
     return metrics, profile
 
 
-# ---------------------------------------------------------------------------
-# Pareto front construction (Section III-B & IV-D)
-# ---------------------------------------------------------------------------
-
-
 def weight_grid(resolution: float = 0.1) -> list[tuple[float, float, float]]:
-    """Return 3-agent simplex weight tuples (w0, w1, w2) summing to 1."""
+    """Return 3-agent weight tuples (w0, w1, w2) on the simplex summing to 1."""
     denom = round(1.0 / resolution)
     if denom < 1 or not np.isclose(denom * resolution, 1.0):
         raise ValueError("resolution must evenly divide 1.0")
@@ -334,18 +299,8 @@ def pareto_front(
     return front
 
 
-# ---------------------------------------------------------------------------
-# Post-training EDRLScheduler (clean inference interface)
-# ---------------------------------------------------------------------------
-
-
 class EDRLScheduler:
-    """Trained multi-objective EDRL scheduler for post-training deployment/evaluation.
-
-    Loads all 3 trained D3QN base agents (including their saved input_scale and
-    Algorithm 1 line 16 Q-value running stats) and schedules jobs deterministically
-    for any user-chosen objective preference weights W = (w_CE, w_bal, w_QoS).
-    """
+    """Inference wrapper for a trained 3-agent D3QN ensemble."""
 
     def __init__(
         self,
@@ -435,17 +390,69 @@ class EDRLScheduler:
         )
 
     @torch.no_grad()
+    def _run_batched_policies(
+        self,
+        env_factory,
+        policy_specs: list[tuple[str, tuple[float, ...]]],
+    ) -> list[dict]:
+        """Run K fixed-weight policies in lockstep with one (N, K, state_dim) pass per job."""
+        n_agents = len(self.agents)
+        k_policies = len(policy_specs)
+        w_mat = np.asarray([w for _, w in policy_specs], dtype=np.float64)
+        w_mat = w_mat / w_mat.sum(axis=1, keepdims=True)  # (K, N)
+
+        base_env = env_factory()
+        if hasattr(base_env, "clone_empty"):
+            envs = [base_env] + [base_env.clone_empty() for _ in range(k_policies - 1)]
+        else:
+            envs = [base_env] + [env_factory() for _ in range(k_policies - 1)]
+
+        n_jobs = len(envs[0].jobs)
+        state_dim = envs[0].state_dim
+
+        use_running = np.array(
+            [a.q_stats.count >= 2 and a.q_stats.std > 1e-8 for a in self.agents],
+            dtype=bool,
+        )
+        q_means = np.array([a.q_stats.mean for a in self.agents], dtype=np.float64)
+        q_stds = np.array([max(a.q_stats.std, 1e-6) for a in self.agents], dtype=np.float64)
+
+        obs_buf = np.empty((k_policies, state_dim), dtype=np.float32)
+        for _ in range(n_jobs):
+            mask = envs[0].mask()
+            for k, env in enumerate(envs):
+                obs_buf[k] = env.observation()
+
+            x = torch.from_numpy(obs_buf).to(self.device)
+            x_exp = x.unsqueeze(0).expand(n_agents, k_policies, state_dim)
+            raw_q = self._batched_net(x_exp).cpu().numpy().astype(np.float64)
+
+            z_q = np.empty_like(raw_q)
+            for n in range(n_agents):
+                if use_running[n]:
+                    z_q[n] = (raw_q[n] - q_means[n]) / q_stds[n]
+                else:
+                    norms = np.linalg.norm(raw_q[n][:, mask], axis=1, keepdims=True)
+                    z_q[n] = np.where(norms > 1e-8, raw_q[n] / np.maximum(norms, 1e-8), 0.0)
+
+            scores = np.einsum("kn,nkj->kj", w_mat, z_q)
+            scores[:, ~mask] = -np.inf
+            actions = scores.argmax(axis=1)
+            for k, env in enumerate(envs):
+                env.step(int(actions[k]))
+
+        return [
+            dict(policy=label, ensemble_weights=list(w), **env.metrics())
+            for (label, w), env in zip(policy_specs, envs)
+        ]
+
+    @torch.no_grad()
     def evaluate_pareto(
         self,
         env_factory,
         resolution: float = 0.1,
     ) -> dict:
-        """Sweep ensemble weights W across the simplex using lockstep batched inference.
-
-        Runs all K = N + |grid| policies simultaneously with a single batched
-        (N, K, state_dim) forward pass per job arrival — mathematically identical
-        to K independent rollouts, but 15-25x faster on Apple Silicon CPU/MPS.
-        """
+        """Evaluate all ensemble weights on the simplex using batched inference."""
         grid = weight_grid(resolution)
         n_agents = len(self.agents)
         policy_specs: list[tuple[str, tuple[float, ...]]] = [
@@ -454,97 +461,12 @@ class EDRLScheduler:
         ] + [("ensemble", tuple(w)) for w in grid]
 
         if self._batched_net is None:
-            # Fallback for non-standard/mock agents
             all_rows = []
             for label, w in policy_specs:
                 m = rollout(env_factory(), Ensemble(self.agents, w))
                 all_rows.append(dict(policy=label, ensemble_weights=list(w), **m))
         else:
-            k_policies = len(policy_specs)
-            w_mat = np.asarray([w for _, w in policy_specs], dtype=np.float64)
-            w_mat = w_mat / w_mat.sum(axis=1, keepdims=True)  # (K, N)
-
-            envs = [env_factory() for _ in range(k_policies)]
-            n_jobs = len(envs[0].jobs)
-            state_dim = envs[0].state_dim
-
-            # Pre-extract per-agent Q-value standardization parameters (Alg. 1 line 16)
-            use_running = np.array(
-                [a.q_stats.count >= 2 and a.q_stats.std > 1e-8 for a in self.agents],
-                dtype=bool,
-            )
-            q_means = np.array([a.q_stats.mean for a in self.agents], dtype=np.float64)
-            q_stds = np.array([max(a.q_stats.std, 1e-6) for a in self.agents], dtype=np.float64)
-
-            obs_buf = np.empty((k_policies, state_dim), dtype=np.float32)
-            if not envs[0].defer_horizons:
-                for _ in range(n_jobs):
-                    mask = envs[0].mask()
-                    for k, env in enumerate(envs):
-                        obs_buf[k] = env.observation()
-
-                    # Single batched forward pass for all N agents x K policies -> (N, K, J)
-                    x = torch.from_numpy(obs_buf).to(self.device)
-                    x_exp = x.unsqueeze(0).expand(n_agents, k_policies, state_dim)
-                    raw_q = self._batched_net(x_exp).cpu().numpy().astype(np.float64)
-
-                    # Standardize each agent identically to InferenceAgent.standardized_q
-                    z_q = np.empty_like(raw_q)
-                    for n in range(n_agents):
-                        if use_running[n]:
-                            z_q[n] = (raw_q[n] - q_means[n]) / q_stds[n]
-                        else:
-                            norms = np.linalg.norm(raw_q[n][:, mask], axis=1, keepdims=True)
-                            z_q[n] = np.where(norms > 1e-8, raw_q[n] / np.maximum(norms, 1e-8), 0.0)
-
-                    # Vectorized ensemble combination W · Z(Q)^T -> (K, J)
-                    scores = np.einsum("kn,nkj->kj", w_mat, z_q)
-                    scores[:, ~mask] = -np.inf
-                    actions = scores.argmax(axis=1)
-                    for k, env in enumerate(envs):
-                        env.step(int(actions[k]))
-            else:
-                # Variable-length episodes when DEFER actions are enabled:
-                # batch all still-active policies with per-policy action masks.
-                active = list(range(k_policies))
-                action_dim = envs[0].action_dim
-                while active:
-                    m_act = len(active)
-                    obs_act = np.empty((m_act, state_dim), dtype=np.float32)
-                    mask_act = np.empty((m_act, action_dim), dtype=bool)
-                    for i, k in enumerate(active):
-                        obs_act[i] = envs[k].observation()
-                        mask_act[i] = envs[k].mask()
-
-                    x = torch.from_numpy(obs_act).to(self.device)
-                    x_exp = x.unsqueeze(0).expand(n_agents, m_act, state_dim)
-                    raw_q = self._batched_net(x_exp).cpu().numpy().astype(np.float64)
-
-                    z_q = np.empty_like(raw_q)
-                    for n in range(n_agents):
-                        if use_running[n]:
-                            z_q[n] = (raw_q[n] - q_means[n]) / q_stds[n]
-                        else:
-                            masked_q = np.where(mask_act, raw_q[n], 0.0)
-                            norms = np.linalg.norm(masked_q, axis=1, keepdims=True)
-                            z_q[n] = np.where(norms > 1e-8, raw_q[n] / np.maximum(norms, 1e-8), 0.0)
-
-                    w_sub = w_mat[active]
-                    scores = np.einsum("kn,nkj->kj", w_sub, z_q)
-                    scores[~mask_act] = -np.inf
-                    actions = scores.argmax(axis=1)
-
-                    next_active = []
-                    for i, k in enumerate(active):
-                        _, _, done, _, _ = envs[k].step(int(actions[i]))
-                        if not done:
-                            next_active.append(k)
-                    active = next_active
-
-            all_rows = [
-                dict(policy=label, ensemble_weights=list(w), **env.metrics())
-                for (label, w), env in zip(policy_specs, envs)
-            ]
+            all_rows = self._run_batched_policies(env_factory, policy_specs)
 
         front = pareto_front(all_rows)
         qos_choice = max(front, key=lambda r: (r["mean_qos"], -r["cohort_carbon_kg"]))
@@ -595,6 +517,55 @@ def _pool_day_metrics(day_rows: list[dict]) -> dict:
     )
 
 
+def _agent_to_cpu_payload(agent) -> dict:
+    """Serialize an InferenceAgent / D3QN to a lightweight CPU dict for worker processes."""
+    return dict(
+        state_dim=agent.state_dim,
+        action_dim=agent.action_dim,
+        preference=list(agent.preference),
+        config=dict(agent.config) if isinstance(agent.config, dict) else dict(vars(agent.config)),
+        online={k: v.detach().cpu() for k, v in agent.model.state_dict().items()},
+        q_stats=agent.q_stats.state_dict(),
+    )
+
+
+def _pareto_day_worker(task):
+    """Run one validation day's Pareto sweep in an isolated CPU worker process."""
+    (
+        day,
+        jobs,
+        warm,
+        wb,
+        start_ts,
+        c_times,
+        c_vals,
+        topology,
+        env_kwargs,
+        agent_payloads,
+        resolution,
+    ) = task
+    torch.set_num_threads(1)
+    carbon = Carbon(c_times, c_vals)
+    agents = [InferenceAgent(p, device="cpu") for p in agent_payloads]
+    sched = EDRLScheduler(agents, topology, {}, device="cpu")
+    cap = sum(topology["node_counts"])
+
+    def _make():
+        return SchedulingEnv(
+            jobs=jobs,
+            carbon=carbon,
+            capacity=cap,
+            start=start_ts,
+            arrivals_end=start_ts + 86400.0,
+            topology=topology,
+            warm_jobs=warm,
+            warm_bindings=wb,
+            **env_kwargs,
+        )
+
+    return day, sched.evaluate_pareto(_make, resolution=resolution)
+
+
 def evaluate_split(
     scheduler: EDRLScheduler,
     bundle: dict,
@@ -605,13 +576,11 @@ def evaluate_split(
     frozen_weights: dict[str, list[float]] | None = None,
     resolution: float = 0.1,
 ) -> dict:
-    """Evaluate baselines + EDRL across a multi-day split (validation or untouched test).
+    """Evaluate baselines and EDRL across a multi-day split.
 
-    - When `frozen_weights` is None (validation mode): sweeps the full weight grid
-      across all days, computes the pooled Pareto front, and returns the selected
-      `qos_focused`, `balanced`, and `carbon_focused` weight vectors to freeze.
-    - When `frozen_weights` is provided (untouched test mode): evaluates ONLY those
-      frozen weight vectors on `days` with zero test-set tuning or selection!
+    If frozen_weights is None (validation), sweeps the weight grid and picks
+    operating points to freeze. If frozen_weights is given (test), evaluates
+    only those weight vectors with no selection on the split.
     """
     from .data import case_jobs
 
@@ -626,12 +595,14 @@ def evaluate_split(
     capacity = sum(topology["node_counts"])
 
     env_factories = {}
+    day_slices = {}
     for day in days:
         jobs, warm = case_jobs(bundle, day)
         if not jobs:
             raise ValueError(f"no arriving jobs found on split day {day}")
         start = timestamp(day)
         wb = {j.job_id: bundle["allocations"][j.job_id] for j in warm}
+        day_slices[day] = (jobs, warm, wb, start)
 
         def _make(j=jobs, w=warm, s=start, bnd=wb):
             return SchedulingEnv(
@@ -655,7 +626,7 @@ def evaluate_split(
 
         env_factories[day] = _make
 
-    # 1. Baselines across every day in the split
+    # 1. Baselines across every day in the split (reuse 1 env per day across heuristics)
     baseline_names = (
         "historical_log",
         "earliest_finish",
@@ -669,8 +640,9 @@ def evaluate_split(
             bundle, day, topology, gpu_power_watts=gpu_power_watts, power_mode=power_mode
         )
         per_day_baselines[day]["historical_log"] = hist_m
+        base_env = env_factories[day]()
         for kind in ("earliest_finish", "cleanest_idle", "round_robin", "lowest_carbon"):
-            per_day_baselines[day][kind] = rollout(env_factories[day](), Heuristic(kind))
+            per_day_baselines[day][kind] = rollout(base_env, Heuristic(kind))
 
     pooled_baselines = {
         name: _pool_day_metrics([per_day_baselines[d][name] for d in days])
@@ -680,12 +652,20 @@ def evaluate_split(
     # 2. EDRL evaluation (frozen-weight test vs validation Pareto selection)
     if frozen_weights is not None:
         per_day_edrl: dict[str, dict[str, dict]] = {d: {} for d in days}
-        for label, w in frozen_weights.items():
-            policy = Ensemble(scheduler.agents, w)
+        if scheduler._batched_net is not None and len(frozen_weights) > 1:
+            specs = [(label, tuple(w)) for label, w in frozen_weights.items()]
             for day in days:
-                per_day_edrl[day][label] = dict(
-                    ensemble_weights=list(w), **rollout(env_factories[day](), policy)
-                )
+                rows = scheduler._run_batched_policies(env_factories[day], specs)
+                for row in rows:
+                    label = row["policy"]
+                    per_day_edrl[day][label] = row
+        else:
+            for label, w in frozen_weights.items():
+                policy = Ensemble(scheduler.agents, w)
+                for day in days:
+                    per_day_edrl[day][label] = dict(
+                        ensemble_weights=list(w), **rollout(env_factories[day](), policy)
+                    )
         pooled_edrl = {
             label: dict(
                 ensemble_weights=list(w),
@@ -703,10 +683,54 @@ def evaluate_split(
         )
 
     # Validation mode: sweep simplex across all validation days & pool
-    per_day_pareto = {
-        day: scheduler.evaluate_pareto(env_factories[day], resolution=resolution)
-        for day in days
-    }
+    total_split_jobs = sum(len(day_slices[d][0]) for d in days)
+    can_parallel = (
+        len(days) > 1
+        and scheduler.device.type == "cpu"
+        and scheduler._batched_net is not None
+        and pue is None
+        and total_split_jobs >= 500
+    )
+    if can_parallel:
+        n_workers = min(len(days), os.cpu_count() or 4, 8)
+        agent_payloads = [_agent_to_cpu_payload(a) for a in scheduler.agents]
+        env_kwargs = dict(
+            gpu_power_watts=gpu_power_watts,
+            power_mode=power_mode,
+            state_mode=state_mode,
+            reward_mode=reward_mode,
+            defer_horizons=defer_horizons,
+            max_total_defer=max_total_defer,
+            min_defer_runtime=min_defer_runtime,
+        )
+        c_times = bundle["carbon"].times
+        c_vals = bundle["carbon"].values
+        tasks = [
+            (
+                d,
+                day_slices[d][0],
+                day_slices[d][1],
+                day_slices[d][2],
+                day_slices[d][3],
+                c_times,
+                c_vals,
+                topology,
+                env_kwargs,
+                agent_payloads,
+                resolution,
+            )
+            for d in days
+        ]
+        ctx = mp.get_context("spawn")
+        per_day_pareto = {}
+        with ctx.Pool(processes=n_workers) as pool:
+            for d, res in pool.imap_unordered(_pareto_day_worker, tasks):
+                per_day_pareto[d] = res
+    else:
+        per_day_pareto = {
+            day: scheduler.evaluate_pareto(env_factories[day], resolution=resolution)
+            for day in days
+        }
     n_sol = len(per_day_pareto[days[0]]["all_solutions"])
     pooled_all = []
     for idx in range(n_sol):
@@ -772,11 +796,6 @@ def select_operating_points(
     }
 
 
-# ---------------------------------------------------------------------------
-# Paper-style matplotlib figures (Figs. 4, 5, 6)
-# ---------------------------------------------------------------------------
-
-
 def _setup_matplotlib():
     os.environ.setdefault(
         "MPLCONFIGDIR", str(Path(tempfile.gettempdir()) / "edrl-matplotlib")
@@ -822,7 +841,7 @@ def plot_convergence(history: list[dict], output_path: str | Path, title: str = 
     axes[0].plot(iters, ce_vals, alpha=0.45, linewidth=1.0, label="Raw Data")
     axes[0].plot(iters, ce_smooth, linewidth=1.8, label="Smoothed Data")
     axes[0].set_ylabel(ce_label)
-    axes[0].set_title(f"{title} — Carbon Emission")
+    axes[0].set_title(f"{title} - Carbon Emission")
     axes[0].legend()
     axes[0].grid(alpha=0.25)
 
@@ -830,7 +849,7 @@ def plot_convergence(history: list[dict], output_path: str | Path, title: str = 
     axes[1].plot(iters, qos_smooth, linewidth=1.8, label="Smoothed Data")
     axes[1].set_xlabel("Iteration number")
     axes[1].set_ylabel("Average QoS")
-    axes[1].set_title(f"{title} — QoS")
+    axes[1].set_title(f"{title} - QoS")
     axes[1].legend()
     axes[1].grid(alpha=0.25)
 

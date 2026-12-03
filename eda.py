@@ -43,7 +43,6 @@ JOB_COLUMNS = [
 ]
 
 
-# CORE: generate the analysis
 def generate(root, output, only="all", start=None, end=None):
     """Read selected source series and write plots plus JSON provenance/coverage.
 
@@ -544,7 +543,6 @@ def scheduling_eda(root, output):
     return summary, charts
 
 
-# CORE: aggregate jobs, power, and workload features
 def daily_jobs(paths, start=None, end=None):
     """Summarize recorded submissions/outcomes by UTC day, not policy observations.
 
@@ -772,7 +770,6 @@ def interval_hourly(starts, ends, weights, boundaries):
     return np.maximum(result, 0)
 
 
-# MISCELLANEOUS: data loading, plotting, and command-line options
 def load_carbon(path, start=None, end=None):
     """Return (intensity_series, coverage_notes) without filling missing bins.
 

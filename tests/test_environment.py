@@ -41,10 +41,10 @@ class TestEnvironment(unittest.TestCase):
         env = SchedulingEnv(jobs, synthetic_carbon(), 3, DAY_START, topology=top)
         # Job 0 goes to VC 0 -> VC 0 becomes busy for 3600s
         env.step(0)
-        # Job 1 needs 1 GPU: VC 0 IS STILL LEGAL (busy VCs can queue for carbon deferral!)
+        # Job 1 needs 1 GPU: VC 0 stays legal even while busy
         self.assertEqual(env.mask().tolist(), [True, True])
         env.step(0)
-        # Job 1 waited 3590s on VC 0!
+        # Job 1 waited 3590s on VC 0
         self.assertAlmostEqual(env.waits[1], 3590.0, places=6)
         self.assertAlmostEqual(env.job_qos[1], 60.0 / 3650.0, places=6)
         # Job 2 needs 2 GPUs: only VC 1 has enough capacity

@@ -79,7 +79,7 @@ def main():
             drop_stats[tag]["mean_drop"].append(md)
             print(f"    <={hl:3s}: avg best drop={md:5.2f}% | P(drop>=15%)={ge15:5.1f}% | P(drop>=25%)={ge25:5.1f}%")
 
-    # Compute exact 28-day July Marconi100 temporal oracle ceilings on both IT-NO and DE!
+    # Compute 28-day July temporal oracle ceilings on IT-NO and DE
     print("\n=== EXACT 28-DAY JULY MARCONI100 TEMPORAL ORACLE CEILINGS (259,091 jobs) ===")
     bundle = load_dataset(ROOT, gpus_per_node=4, load_power_profiles=False, gpu_filter="requested_only", completed_only=False, load_pue=False)
     days = [f"2021-07-{d:02d}" for d in range(2, 30)]

@@ -1,17 +1,10 @@
-"""Post-training scheduling & strict split evaluation CLI.
+"""Schedule jobs or evaluate a trained model on a single day or val/test split.
 
 Examples:
-    # Single-day full Pareto sweep + Fig. 5 & 6 plots:
-    python3 schedule.py --model results/case_june29_m3pro/final_model.pt --day 2021-06-29 --pareto
-
-    # Single-day concrete schedule with explicit ensemble weights (w_CE, w_bal, w_QoS):
-    python3 schedule.py --model results/case_june29_m3pro/final_model.pt --day 2021-06-29 --weights 0.5 0.1 0.4
-
-    # Strict May-trained model -> June validation split (selects & freezes weights):
-    python3 schedule.py --model results/strict_may_m3pro/best_model.pt --split val
-
-    # Strict May-trained model -> ONE-SHOT untouched July test split (uses frozen June weights):
-    python3 schedule.py --model results/strict_may_m3pro/best_model.pt --split test
+    python3 schedule.py --model results/exp7_effective_energy_48h/best_model.pt --day 2021-06-29 --pareto
+    python3 schedule.py --model results/exp7_effective_energy_48h/best_model.pt --day 2021-06-29 --weights 0.5 0.3 0.2
+    python3 schedule.py --model results/exp7_effective_energy_48h/best_model.pt --split val
+    python3 schedule.py --model results/exp7_effective_energy_48h/best_model.pt --split test
 """
 
 from __future__ import annotations
@@ -133,9 +126,7 @@ def main():
         load_pue=bool(cfg.get("use_pue", False)),
     )
 
-    # ------------------------------------------------------------------
-    # Multi-day strict split evaluation (--split val | test)
-    # ------------------------------------------------------------------
+    # Multi-day split evaluation (--split val or test)
     if args.split:
         disk_cfg = json.loads((ROOT / "config.json").read_text())
         days = list(cfg.get(f"{args.split}_days") or disk_cfg.get(f"{args.split}_days") or [])
@@ -163,7 +154,7 @@ def main():
             print(f"\nSaved frozen validation weights to {out_dir / 'frozen_validation.json'}")
             return
 
-        # Strict untouched test mode: MUST use frozen validation weights (never tune on July!)
+        # Test split requires frozen validation weights from --split val
         val_file = model_path.parent / "frozen_validation.json"
         if not val_file.exists():
             raise SystemExit(
@@ -188,9 +179,7 @@ def main():
         print(f"\nSaved untouched July test report to {out_dir / 'test_report.json'}")
         return
 
-    # ------------------------------------------------------------------
-    # Single-day scheduling mode (--day YYYY-MM-DD)
-    # ------------------------------------------------------------------
+    # Single-day scheduling (--day YYYY-MM-DD)
     jobs, warm = case_jobs(bundle, args.day)
     if not jobs:
         raise ValueError(f"No arriving jobs found on {args.day}")

@@ -68,7 +68,7 @@ class TestPaperD3QN(unittest.TestCase):
         self.assertTrue(torch.allclose(res, torch.tensor([3.5, 5.5, 2.0])))
 
     def test_polyak_soft_target_update_direction_is_correct(self):
-        # CRITICAL FIX CHECK: tau=0.01 must give 0.99*old_target + 0.01*online (NOT 0.01*old + 0.99*online!)
+        # tau=0.01 should give 0.99*old_target + 0.01*online (not inverted)
         cfg = D3QNConfig(
             tau=0.01,
             batch_size=4,
@@ -102,6 +102,74 @@ class TestPaperD3QN(unittest.TestCase):
             agent.end_episode()
         self.assertAlmostEqual(agent.epsilon, 0.1)
 
+    def test_cosine_lr_schedule_and_checkpoint_resume(self):
+        from src.model import BatchedD3QNEnsemble
+
+        cfg = D3QNConfig(
+            batch_size=8,
+            learning_starts=8,
+            replay_capacity=32,
+            hidden=(16,),
+            heads=(8,),
+            learning_rate=1e-4,
+            lr_schedule="cosine",
+            lr_min=1e-5,
+            lr_total_episodes=1000,
+            epsilon_start=0.4,
+            epsilon_min=0.02,
+            epsilon_decay=0.996,
+            seed=2,
+        )
+        ens = BatchedD3QNEnsemble(4, 3, preferences=[(1.8, 0.2), (1.0, 1.0), (0.2, 1.8)], config=cfg)
+        self.assertAlmostEqual(ens.current_lr, 1e-4, places=10)
+        self.assertAlmostEqual(ens.optimizer.param_groups[0]["lr"], 1e-4, places=10)
+
+        for _ in range(500):
+            ens.end_episode()
+        self.assertAlmostEqual(ens.current_lr, 5.5e-5, places=10)
+        self.assertAlmostEqual(ens.optimizer.param_groups[0]["lr"], 5.5e-5, places=10)
+        self.assertAlmostEqual(ens.epsilon, max(0.02, 0.4 * (0.996 ** 500)), places=10)
+
+        # Checkpoint round-trip at episode 500 preserves exact LR and next-step loss
+        buf = SharedReplayBuffer(32, 4, 3)
+        for i in range(16):
+            vr = np.array([0.2 + 0.01 * i, 1.3], dtype=np.float32)
+            ens.observe_reward(vr)
+            buf.append(
+                np.ones(4, np.float32) * (i + 1),
+                i % 3,
+                vr,
+                np.ones(4, np.float32) * (i + 2),
+                i == 15,
+                np.array([True, True, True]),
+            )
+        ens.learn(buf)
+        restored = BatchedD3QNEnsemble.from_checkpoint(deepcopy(ens.checkpoint_payload()))
+        self.assertAlmostEqual(restored.current_lr, 5.5e-5, places=10)
+        self.assertAlmostEqual(restored.optimizer.param_groups[0]["lr"], 5.5e-5, places=10)
+
+        buf2 = SharedReplayBuffer(32, 4, 3)
+        buf2.load_state_dict(deepcopy(buf.state_dict()))
+        l1 = ens.learn(buf)
+        l2 = restored.learn(buf2)
+        for a_v, b_v in zip(l1, l2):
+            self.assertAlmostEqual(a_v, b_v, places=10)
+
+        # At and beyond total episodes, LR clamps smoothly at lr_min (never bounces back up)
+        for _ in range(600):
+            ens.end_episode()
+        self.assertAlmostEqual(ens.current_lr, 1e-5, places=10)
+        self.assertAlmostEqual(ens.optimizer.param_groups[0]["lr"], 1e-5, places=10)
+        self.assertAlmostEqual(ens.epsilon, 0.02, places=10)
+
+        # Backward compatibility: legacy checkpoint without lr_schedule fields loads cleanly
+        legacy_payload = deepcopy(ens.checkpoint_payload())
+        for k in ("lr_schedule", "lr_min", "lr_total_episodes"):
+            legacy_payload["config"].pop(k, None)
+        legacy_restored = BatchedD3QNEnsemble.from_checkpoint(legacy_payload)
+        self.assertEqual(legacy_restored.config.lr_schedule, "constant")
+        self.assertAlmostEqual(legacy_restored.current_lr, 1e-4, places=10)
+
     def test_learns_distinct_preferences_and_updates_q_stats(self):
         # State [1,0]: action 0 has low carbon/low QoS; action 1 has high carbon/high QoS
         cfg = D3QNConfig(
@@ -130,7 +198,7 @@ class TestPaperD3QN(unittest.TestCase):
             ce_agent.learn(buf)
             qos_agent.learn(buf)
 
-        # Carbon-heavy agent must prefer action 0; QoS-heavy agent must prefer action 1!
+        # Carbon-heavy agent should prefer action 0; QoS-heavy agent should prefer action 1
         self.assertEqual(int(ce_agent.q_values(s).argmax()), 0)
         self.assertEqual(int(qos_agent.q_values(s).argmax()), 1)
         # Algorithm 1 line 16: q_stats must be populated
