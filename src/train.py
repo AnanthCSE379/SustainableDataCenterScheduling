@@ -179,6 +179,7 @@ def make_env_factory(bundle: dict, day: str, topology: dict, config: dict):
     defer_horizons = tuple(float(h) for h in config.get("defer_horizons", ()))
     max_total_defer = float(config.get("max_total_defer", 21600.0))
     min_defer_runtime = float(config.get("min_defer_runtime", 3600.0))
+    vc_backfill = bool(config.get("vc_backfill", False))
     pue = bundle.get("pue") if config.get("use_pue", False) else None
     carbon = bundle["carbon"]
 
@@ -200,6 +201,7 @@ def make_env_factory(bundle: dict, day: str, topology: dict, config: dict):
             max_total_defer=max_total_defer,
             min_defer_runtime=min_defer_runtime,
             pue=pue,
+            vc_backfill=vc_backfill,
         )
 
     return _factory
@@ -285,7 +287,11 @@ def train_edrl(
     update_every = int(config.get("update_every", 4))
     checkpoint_every = int(config.get("checkpoint_every", 100))
     val_every = int(config.get("val_every", 100))
-    snapshot_iters = set(int(i) for i in config.get("pareto_snapshot_iterations", []))
+    snapshot_iters = (
+        set()
+        if config.get("mode") == "multiday"
+        else set(int(i) for i in config.get("pareto_snapshot_iterations", []))
+    )
     ensemble_resolution = float(config.get("ensemble_resolution", 0.1))
     base_seed = int(config.get("seed", 0))
     val_days_list = list(val_days or [])
@@ -476,9 +482,7 @@ def train_edrl(
         if recorder is not None:
             recorder.finish_episode(identity, ep_metrics)
 
-        # Multi-day training mixes days with very different workloads, so raw carbon is
-        # not comparable across iterations. Track carbon relative to the Earliest-Finish
-        # baseline on the SAME day (computed once per day, lazily).
+        # Track carbon relative to the same-day Earliest-Finish baseline
         if day not in ef_reference:
             ef_reference[day] = float(
                 rollout(env_factories[day](), Heuristic("earliest_finish"))["cohort_carbon_kg"]
@@ -711,6 +715,10 @@ def run_experiment(args) -> dict:
         config["epsilon_min"] = float(args.epsilon_min)
     if getattr(args, "epsilon_decay", None) is not None:
         config["epsilon_decay"] = float(args.epsilon_decay)
+    if getattr(args, "carbon_file", None) is not None:
+        config["carbon_file"] = str(args.carbon_file)
+    if getattr(args, "vc_backfill", False):
+        config["vc_backfill"] = True
     if args.smoke:
         config["iterations"] = min(int(config["iterations"]), 20)
         config["learning_starts"] = 64
@@ -734,6 +742,7 @@ def run_experiment(args) -> dict:
                 gpu_filter=str(config.get("gpu_filter", "requested_only")),
                 completed_only=bool(config.get("completed_only", False)),
                 load_pue=bool(config.get("use_pue", False)),
+                carbon_file=config.get("carbon_file"),
             )
             if config["mode"] == "case_study":
                 train_days = [config["case_day"]]
@@ -968,8 +977,9 @@ def main():
             "paper_ci_window_forecast",
             "paper_ci_window_forecast_occ",
             "paper_ci_window_effective",
+            "paper_ci_window_effective_wait",
         ],
-        help="State mode: paper (11-dim), paper_ci (12-dim), paper_ci_forecast (12+H), paper_ci_window_forecast (12+H), paper_ci_window_forecast_occ (12+3H), or paper_ci_window_effective (12+H congestion-adjusted delta_eff)",
+        help="State mode: paper (11-dim), paper_ci (12-dim), paper_ci_forecast (12+H), paper_ci_window_forecast (12+H), paper_ci_window_forecast_occ (12+3H), paper_ci_window_effective (12+H), or paper_ci_window_effective_wait (12+H with signed per-VC wait)",
     )
     parser.add_argument(
         "--reward-mode",
@@ -989,6 +999,8 @@ def main():
     parser.add_argument("--preset", default="m3pro", choices=["m3pro", "paper"], help="Hyperparameter preset: m3pro (stabilized 256-wide, B=512, Huber+LayerNorm) or paper (128-wide, B=128, MSE)")
     parser.add_argument("--split-preset", default=None, choices=["may_only", "option_b", "may15_jun10"], help="Multi-day split preset: may_only (30d May), option_b (40d May2-Jun10), or may15_jun10 (27d May15-Jun10, 8d stratified Jun16-30 val)")
     parser.add_argument("--device", default=None, choices=["auto", "mps", "cpu", "cuda"], help="Compute device (default: auto benchmarks MPS vs CPU)")
+    parser.add_argument("--carbon-file", default=None, help="Path to grid carbon intensity CSV (default: data/external/carbon_emissions_data_15m.csv)")
+    parser.add_argument("--vc-backfill", action="store_true", help="Enable synchronized per-VC EASY-Backfill gap-packing inside each VC")
     parser.add_argument("--smoke", action="store_true", help="Fast smoke run (20 iterations)")
     parser.add_argument("--resume", action="store_true", help="Resume from checkpoint.pt")
     parser.add_argument("--eval-test", action="store_true", help="After May training & June freezing, run one-shot evaluation on untouched July test_days")

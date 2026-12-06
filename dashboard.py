@@ -641,8 +641,7 @@ def cached_episode(path, identity, revision):
 def revision(folder):
     return tuple(
         (path.name, path.stat().st_size, path.stat().st_mtime_ns)
-        # Shared-memory lock bookkeeping can change during read-only access;
-        # only the database/WAL signal a change in committed episode content.
+        # Only the database and WAL files reflect committed episode updates
         for path in (folder / DATABASE, folder / (DATABASE + "-wal"))
         if path.is_file()
     )

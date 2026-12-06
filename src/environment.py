@@ -101,6 +101,7 @@ class SchedulingEnv:
         allow_carbon_wrap: bool = True,
         pue: PUESeries | None = None,
         record_assignments: bool = True,
+        vc_backfill: bool = False,
     ):
         self.jobs = sorted(jobs, key=lambda j: (j.request.submit, j.request.job_id))
         if not self.jobs:
@@ -124,6 +125,7 @@ class SchedulingEnv:
         self.allow_carbon_wrap = bool(allow_carbon_wrap)
         self.pue = pue
         self.record_assignments = bool(record_assignments)
+        self.vc_backfill = bool(vc_backfill)
 
         if self.power_mode not in ("paper", "trace"):
             raise ValueError(f"unknown power_mode: {self.power_mode}")
@@ -134,6 +136,7 @@ class SchedulingEnv:
             "paper_ci_window_forecast",
             "paper_ci_window_forecast_occ",
             "paper_ci_window_effective",
+            "paper_ci_window_effective_wait",
         ):
             raise ValueError(f"unknown state_mode: {self.state_mode}")
         if self.reward_mode not in ("paper", "additive_relative", "additive_energy_weighted"):
@@ -220,6 +223,7 @@ class SchedulingEnv:
         self._track_future_occ = self.state_mode in (
             "paper_ci_window_forecast_occ",
             "paper_ci_window_effective",
+            "paper_ci_window_effective_wait",
         )
         self._occ_bin_sec = 300.0  # 5-min exact GPU-second occupancy bins
         self._occ_inv_all = 1.0 / max(self._occ_bin_sec * self._total_gpus, 1.0)
@@ -282,6 +286,7 @@ class SchedulingEnv:
             "min_defer_runtime",
             "allow_carbon_wrap",
             "pue",
+            "vc_backfill",
             "_forecast_horizons",
             "topology",
             "node_counts",
@@ -333,6 +338,7 @@ class SchedulingEnv:
             "paper_ci_window_forecast",
             "paper_ci_window_forecast_occ",
             "paper_ci_window_effective",
+            "paper_ci_window_effective_wait",
         ):
             return None
         n = len(self.jobs)
@@ -481,6 +487,15 @@ class SchedulingEnv:
         self.slot_bookings: list[dict[int, list[tuple[float, float]]]] = [
             {} for _ in range(self.num_vcs)
         ]
+        # Vectorized fast-path mirrors: single-interval booking start (-inf otherwise) and >=2-interval dict
+        self._b1_start: list[np.ndarray] = [
+            np.full(c, -np.inf, dtype=np.float64) for c in self._vc_caps_list
+        ]
+        self._multi_bookings: list[dict[int, list[tuple[float, float]]]] = [
+            {} for _ in range(self.num_vcs)
+        ]
+        self._cached_obs_key: tuple[int, float] | None = None
+        self._cached_obs: np.ndarray | None = None
         self._busy_gpus: list[int] = list(self._initial_busy_gpus)
         self._busy_events: list[tuple[float, int, int]] = list(self._initial_busy_events)
         self._last_idle_time: float = self.start
@@ -525,17 +540,23 @@ class SchedulingEnv:
             "paper_ci_forecast",
             "paper_ci_window_forecast",
             "paper_ci_window_effective",
+            "paper_ci_window_effective_wait",
         ):
             return (3 + self.num_vcs) + 1 + len(self._forecast_horizons)
         return (3 + self.num_vcs) + (1 if self.state_mode == "paper_ci" else 0)
 
     def observation_scale(self) -> tuple[float, ...]:
         """Fixed divisors to keep state features roughly O(1) for the neural network."""
+        vc_scales = (
+            [1.0] * self.num_vcs
+            if self.state_mode == "paper_ci_window_effective_wait"
+            else [float(c) for c in self.vc_capacities]
+        )
         scales = [
             1.0,  # arrival time in days [0, 1)
             float(self.vc_capacities.max()),  # job GPU count
             1.0,  # runtime in days
-            *[float(c) for c in self.vc_capacities],  # idle GPUs per VC
+            *vc_scales,  # per-VC idle GPUs or signed load in [-1, 1]
         ]
         if self.state_mode in (
             "paper_ci",
@@ -543,6 +564,7 @@ class SchedulingEnv:
             "paper_ci_window_forecast",
             "paper_ci_window_forecast_occ",
             "paper_ci_window_effective",
+            "paper_ci_window_effective_wait",
         ):
             scales.append(500.0)
         if self.state_mode in (
@@ -550,6 +572,7 @@ class SchedulingEnv:
             "paper_ci_window_forecast",
             "paper_ci_window_forecast_occ",
             "paper_ci_window_effective",
+            "paper_ci_window_effective_wait",
         ):
             scales.extend([0.25] * len(self._forecast_horizons))  # relative CI deltas / effective scores
         if self.state_mode == "paper_ci_window_forecast_occ":
@@ -685,18 +708,106 @@ class SchedulingEnv:
         self._last_idle_time = now
         return [float(cap - b) for cap, b in zip(self._vc_caps_list, busy)]
 
+    def _signed_vc_load(self, now: float, job: Job) -> list[float]:
+        """Signed per-VC load in [-1, 1]: +free_frac when immediate, -wait/(wait+runtime) when queued."""
+        earliest = max(job.request.submit, now)
+        idle = self._idle_gpus_per_vc(earliest)
+        demand = job.gpus
+        runtime = job.runtime
+        end_req = earliest + runtime
+        denom_rt = max(runtime, 1e-9)
+        out: list[float] = []
+        for vc in range(self.num_vcs):
+            cap = self._vc_caps_list[vc]
+            if cap < demand:
+                out.append(-1.0)
+                continue
+            bookings = self.slot_bookings[vc]
+            idle_v = idle[vc]
+            if not bookings:
+                if idle_v >= demand:
+                    out.append(idle_v / float(cap))
+                    continue
+                rel = self.releases[vc]
+                kth = (
+                    float(rel.min())
+                    if demand == 1
+                    else float(np.partition(rel, demand - 1)[demand - 1])
+                )
+                wait = kth - earliest
+                out.append(idle_v / float(cap) if wait <= 1e-9 else -wait / (wait + denom_rt))
+                continue
+
+            rel = self.releases[vc]
+            b1 = self._b1_start[vc]
+            multi = self._multi_bookings[vc]
+            if idle_v >= demand:
+                free_fast = int(np.count_nonzero((rel <= earliest) | (end_req <= b1)))
+                if free_fast >= demand:
+                    out.append(idle_v / float(cap))
+                    continue
+                if multi:
+                    need = demand - free_fast
+                    for s, ivs in multi.items():
+                        if rel[s] <= earliest:
+                            continue
+                        fits = True
+                        for iv_s, iv_e in ivs:
+                            if iv_e <= earliest:
+                                continue
+                            if end_req <= iv_s:
+                                break
+                            fits = False
+                            break
+                        if fits:
+                            need -= 1
+                            if need == 0:
+                                break
+                    if need == 0:
+                        out.append(idle_v / float(cap))
+                        continue
+
+            starts_all = np.where(end_req <= b1, earliest, np.maximum(earliest, rel))
+            if multi:
+                for s, ivs in multi.items():
+                    if rel[s] > earliest:
+                        cand = earliest
+                        for iv_s, iv_e in ivs:
+                            if iv_e <= cand:
+                                continue
+                            if cand + runtime <= iv_s:
+                                break
+                            if iv_e > cand:
+                                cand = iv_e
+                        starts_all[s] = cand
+            kth = (
+                float(starts_all.min())
+                if demand == 1
+                else float(np.partition(starts_all, demand - 1)[demand - 1])
+            )
+            wait = kth - earliest
+            out.append(idle_v / float(cap) if wait <= 1e-9 else -wait / (wait + denom_rt))
+        return out
+
     def observation(self) -> np.ndarray:
-        """Build state vector (paper, paper_ci, paper_ci_forecast, or paper_ci_window_forecast)."""
+        """Build the state vector for the current job."""
         if self.cursor >= len(self.jobs):
             return np.zeros(self.state_dim, dtype=np.float32)
+        cache_key = (self.cursor, self.time)
+        if self._cached_obs_key == cache_key and self._cached_obs is not None:
+            return self._cached_obs.copy()
         job = self.jobs[self.cursor]
         now = self.time
-        idle = self._idle_gpus_per_vc(now)
+        vc_feats = (
+            self._signed_vc_load(now, job)
+            if self.state_mode == "paper_ci_window_effective_wait"
+            else self._idle_gpus_per_vc(now)
+        )
         vec = [
             (job.request.submit - self.start) / 86400.0,
             float(job.gpus),
             job.runtime / 86400.0,
-            *idle,
+            *vc_feats,
         ]
         if self.state_mode in ("paper_ci", "paper_ci_forecast"):
             ci_now = self.carbon.at(now, allow_wrap=self.allow_carbon_wrap)
@@ -710,6 +821,7 @@ class SchedulingEnv:
             "paper_ci_window_forecast",
             "paper_ci_window_forecast_occ",
             "paper_ci_window_effective",
+            "paper_ci_window_effective_wait",
         ):
             if (
                 self._window_forecast is not None
@@ -743,7 +855,10 @@ class SchedulingEnv:
                     )
                     d_wins.append((fut_mean - base_mean) / denom)
             vec.append(base_mean)
-            if self.state_mode == "paper_ci_window_effective":
+            if self.state_mode in (
+                "paper_ci_window_effective",
+                "paper_ci_window_effective_wait",
+            ):
                 occ_feats = self._future_occupancy_features(now)
                 nh = len(self._forecast_horizons)
                 for i in range(nh):
@@ -753,7 +868,10 @@ class SchedulingEnv:
                 vec.extend(d_wins)
                 if self._track_future_occ:
                     vec.extend(self._future_occupancy_features(now))
-        return np.asarray(vec, dtype=np.float32)
+        obs = np.asarray(vec, dtype=np.float32)
+        self._cached_obs_key = cache_key
+        self._cached_obs = obs
+        return obs.copy()
 
     def mask(self) -> np.ndarray:
         """Feasibility action mask bool[action_dim].
@@ -800,19 +918,59 @@ class SchedulingEnv:
         rel = self.releases[vc]
         bookings = self.slot_bookings[vc]
 
-        if not bookings:
-            if demand == 1:
-                chosen = np.array([int(np.argmin(rel))], dtype=np.int64)
-            else:
-                # Stable mergesort preserves exact (release_time, slot_index) FIFO order
-                chosen = np.argsort(rel, kind="mergesort")[:demand]
-            starts = np.maximum(earliest_allowed, rel[chosen])
-            return chosen, starts, starts + runtime
+        def _slot_starts(cand_t: float) -> np.ndarray:
+            if not bookings:
+                return np.maximum(cand_t, rel)
+            end_req = cand_t + runtime
+            starts_arr = np.where(
+                end_req <= self._b1_start[vc],
+                cand_t,
+                np.maximum(cand_t, rel),
+            )
+            multi = self._multi_bookings[vc]
+            if multi:
+                for s, ivs in multi.items():
+                    if rel[s] > cand_t:
+                        c = cand_t
+                        for iv_s, iv_e in ivs:
+                            if iv_e <= c:
+                                continue
+                            if c + runtime <= iv_s:
+                                break
+                            if iv_e > c:
+                                c = iv_e
+                        starts_arr[s] = c
+            return starts_arr
 
-        starts_all = np.maximum(earliest_allowed, rel)
-        for s, ivs in bookings.items():
-            if rel[s] > earliest_allowed:
-                starts_all[s] = self._earliest_gap_start(ivs, earliest_allowed, runtime)
+        if self.vc_backfill and demand > 1:
+            cand = earliest_allowed
+            while True:
+                starts_all = _slot_starts(cand)
+                chosen = np.argsort(starts_all, kind="mergesort")[:demand]
+                t_sync = float(starts_all[chosen].max())
+                if t_sync <= cand + 1e-9 or not bookings:
+                    starts = np.full(demand, t_sync, dtype=np.float64)
+                    return chosen, starts, starts + runtime
+                # Ensure every chosen slot is also clear across [t_sync, t_sync + runtime]
+                end_sync = t_sync + runtime
+                ok = True
+                for s_raw in chosen:
+                    s = int(s_raw)
+                    if s in bookings:
+                        for iv_s, iv_e in bookings[s]:
+                            if iv_e <= t_sync + 1e-9:
+                                continue
+                            if iv_s < end_sync - 1e-9:
+                                ok = False
+                                break
+                        if not ok:
+                            break
+                if ok:
+                    starts = np.full(demand, t_sync, dtype=np.float64)
+                    return chosen, starts, starts + runtime
+                cand = t_sync
+
+        starts_all = _slot_starts(earliest_allowed)
         if demand == 1:
             chosen = np.array([int(np.argmin(starts_all))], dtype=np.int64)
         else:
@@ -880,6 +1038,8 @@ class SchedulingEnv:
         """Commit non-overlapping [start, end] bookings onto `vc`, preserving usable gaps."""
         rel = self.releases[vc]
         bookings = self.slot_bookings[vc]
+        b1 = self._b1_start[vc]
+        multi = self._multi_bookings[vc]
         heap_valid = self._busy_heap_valid
         last_t = self._last_idle_time
         busy = self._busy_gpus
@@ -910,13 +1070,23 @@ class SchedulingEnv:
                         merged.append((iv_s, iv_e))
                 if not merged:
                     del bookings[s]
+                    b1[s] = -np.inf
+                    multi.pop(s, None)
                     rel[s] = max(float(rel[s]), et)
                 elif len(merged) == 1 and merged[0][0] <= now + 1e-9:
                     del bookings[s]
+                    b1[s] = -np.inf
+                    multi.pop(s, None)
                     rel[s] = merged[0][1]
                 else:
                     bookings[s] = merged
                     rel[s] = merged[-1][1]
+                    if len(merged) == 1:
+                        b1[s] = merged[0][0]
+                        multi.pop(s, None)
+                    else:
+                        b1[s] = -np.inf
+                        multi[s] = merged
             else:
                 cur_rel = float(rel[s])
                 if st > max(now, cur_rel) + 1e-9:
@@ -926,10 +1096,18 @@ class SchedulingEnv:
                     ivs.append((st, et))
                     bookings[s] = ivs
                     rel[s] = et
+                    if len(ivs) == 1:
+                        b1[s] = ivs[0][0]
+                        multi.pop(s, None)
+                    else:
+                        b1[s] = -np.inf
+                        multi[s] = ivs
                 else:
                     rel[s] = max(cur_rel, et)
         if self._track_future_occ:
             self._record_occ_commit(vc, starts, ends)
+        self._cached_obs_key = None
+        self._cached_obs = None
 
     def step(self, action: int):
         """Schedule the current job immediately on a VC or defer it by one horizon."""
@@ -1109,10 +1287,14 @@ class SchedulingEnv:
                     raise ValueError(f"job {jid}: branch duration mismatch")
                 slot_intervals.setdefault((vc, slot), []).append((st, et))
 
-        enforce_fifo = (not self.defer_horizons) if check_fifo is None else bool(check_fifo)
+        enforce_fifo = (
+            (not self.defer_horizons and not self.vc_backfill)
+            if check_fifo is None
+            else bool(check_fifo)
+        )
         for key, intervals in slot_intervals.items():
             ordered = intervals if enforce_fifo else sorted(intervals)
-            for (s1, e1), (s2, e2) in zip(ordered, ordered[1:]):
+            for (_, e1), (s2, _) in zip(ordered, ordered[1:]):
                 if e1 > s2 + 1e-9:
                     raise ValueError(f"GPU overlap or FIFO violation on VC/slot {key}")
         return True
@@ -1277,6 +1459,16 @@ class SchedulingEnv:
         self.slot_bookings = copy.deepcopy(
             snap.get("slot_bookings", [{} for _ in range(self.num_vcs)])
         )
+        self._b1_start = [np.full(c, -np.inf, dtype=np.float64) for c in self._vc_caps_list]
+        self._multi_bookings = [{} for _ in range(self.num_vcs)]
+        for vc, bdict in enumerate(self.slot_bookings):
+            for s, ivs in bdict.items():
+                if len(ivs) == 1:
+                    self._b1_start[vc][int(s)] = float(ivs[0][0])
+                elif len(ivs) >= 2:
+                    self._multi_bookings[vc][int(s)] = ivs
+        self._cached_obs_key = None
+        self._cached_obs = None
         self.routes = dict(snap["routes"])
         self.starts = dict(snap["starts"])
         self.ends = dict(snap["ends"])

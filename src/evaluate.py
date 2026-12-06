@@ -148,14 +148,27 @@ def run_queue_baseline(
     return_schedule: bool = False,
     return_profile: bool = False,
     profile_hours: float = 36.0,
+    hold_threshold_gh: float = 16.0,
+    hold_cap_hours: float = 48.0,
+    lookahead_horizons: tuple[float, ...] = (
+        3600.0,
+        10800.0,
+        21600.0,
+        43200.0,
+        86400.0,
+        129600.0,
+        172800.0,
+    ),
+    min_hold_runtime: float = 300.0,
+    cleanest_vc_first: bool = True,
 ):
-    """Run an online queue-based baseline ('sjf' or 'easy_backfill') on `env`.
+    """Run an online queue-based baseline ('sjf', 'easy_backfill', or 'carbon_easy').
 
     Uses the same cluster topology, warm jobs, job arrival times, runtimes, and
     carbon/QoS accounting as SchedulingEnv, then checks non-overlapping slot
     assignments with env.metrics().
     """
-    if kind not in ("sjf", "easy_backfill"):
+    if kind not in ("sjf", "easy_backfill", "carbon_easy"):
         raise ValueError(f"unknown queue baseline: {kind}")
 
     env.reset()
@@ -163,6 +176,15 @@ def run_queue_baseline(
     n_jobs = len(jobs)
     num_vcs = env.num_vcs
     vc_caps = [int(c) for c in env.vc_capacities]
+
+    # Carbon-aware EASY prefers cleaner VCs first when choosing idle clusters
+    if kind == "carbon_easy" and cleanest_vc_first:
+        vc_order = sorted(range(num_vcs), key=lambda v: (float(env.factors[v]), v))
+    else:
+        vc_order = list(range(num_vcs))
+
+    cap_s = max(0.0, float(hold_cap_hours) * 3600.0)
+    cand_horizons = [0.0] + [float(h) for h in lookahead_horizons if 0.0 < float(h) <= cap_s + 1e-9]
 
     # Split each VC's slots into currently free slots and active warm-job completions
     free_slots: list[list[int]] = [[] for _ in range(num_vcs)]
@@ -182,8 +204,8 @@ def run_queue_baseline(
             vc_busy[vc][end_t] = vc_busy[vc].get(end_t, 0) + len(slots)
 
     def _pick_idle_vc(demand: int) -> int | None:
-        # Lowest VC index that can start the job right now (matches earliest_finish tie-break)
-        for vc in range(num_vcs):
+        # First VC in vc_order that can start the job right now
+        for vc in vc_order:
             if len(free_slots[vc]) >= demand:
                 return vc
         return None
@@ -193,7 +215,7 @@ def run_queue_baseline(
         best_vc = -1
         best_t = float("inf")
         best_extra = 0
-        for vc in range(num_vcs):
+        for vc in vc_order:
             if vc_caps[vc] < head_gpus:
                 continue
             acc = len(free_slots[vc])
@@ -205,13 +227,32 @@ def run_queue_baseline(
                 if acc >= head_gpus:
                     t_res = end_t
                     break
-            if t_res < best_t - 1e-9 or (abs(t_res - best_t) <= 1e-9 and (best_vc < 0 or vc < best_vc)):
+            if t_res < best_t - 1e-9:
                 best_vc = vc
                 best_t = t_res
                 best_extra = acc - head_gpus
         if best_vc < 0 or not np.isfinite(best_t):
             raise RuntimeError(f"could not compute shadow reservation for {head_gpus} GPUs")
         return best_vc, best_t, best_extra
+
+    def _pick_carbon_hold(job) -> float:
+        if len(cand_horizons) <= 1:
+            return 0.0
+        if job.runtime < min_hold_runtime:
+            return 0.0
+        gh = float(job.gpus) * (float(job.runtime) / 3600.0)
+        if gh < hold_threshold_gh:
+            return 0.0
+        t0 = float(job.submit)
+        rt = float(job.runtime)
+        starts_arr = np.array([t0 + h for h in cand_horizons], dtype=np.float64)
+        ci_hours = env.carbon.integrate_hours(
+            starts_arr,
+            starts_arr + rt,
+            allow_wrap=env.allow_carbon_wrap,
+        )
+        best_idx = int(np.argmin(ci_hours))
+        return cand_horizons[best_idx]
 
     def _start_job(job, vc: int, start_t: float) -> None:
         req, out = job.request, job.outcome
@@ -274,15 +315,17 @@ def run_queue_baseline(
     arr_idx = 0
     sjf_heap: list[tuple[float, float, int, object]] = []
     fifo_queue: list = []
+    held_heap: list[tuple[float, float, int, object]] = []
 
-    while arr_idx < n_jobs or sjf_heap or fifo_queue:
+    while arr_idx < n_jobs or sjf_heap or fifo_queue or held_heap:
         has_pending = bool(sjf_heap) if kind == "sjf" else bool(fifo_queue)
         next_arr = jobs[arr_idx].submit if arr_idx < n_jobs else float("inf")
+        next_rel = held_heap[0][0] if held_heap else float("inf")
         next_comp = completions[0][0] if completions else float("inf")
         if not has_pending:
-            now = next_arr
+            now = min(next_arr, next_rel)
         else:
-            now = min(next_arr, next_comp)
+            now = min(next_arr, next_rel, next_comp)
 
         # Free all GPU slots whose running jobs finish by `now`
         while completions and completions[0][0] <= now:
@@ -299,9 +342,22 @@ def run_queue_baseline(
             j = jobs[arr_idx]
             if kind == "sjf":
                 heapq.heappush(sjf_heap, (j.runtime, j.submit, j.job_id, j))
+            elif kind == "carbon_easy":
+                hold_s = _pick_carbon_hold(j)
+                if hold_s > 0.0:
+                    env.defer_counts[j.job_id] = 1
+                    env.total_defer_actions += 1
+                    heapq.heappush(held_heap, (j.submit + hold_s, j.submit, j.job_id, j))
+                else:
+                    fifo_queue.append(j)
             else:
                 fifo_queue.append(j)
             arr_idx += 1
+
+        # Release carbon-held jobs whose target clean window has arrived
+        while held_heap and held_heap[0][0] <= now:
+            _, _, _, j = heapq.heappop(held_heap)
+            fifo_queue.append(j)
 
         if kind == "sjf":
             # Non-preemptive SJF: dispatch shortest waiting job while it fits
@@ -328,7 +384,7 @@ def run_queue_baseline(
                 remaining = [head]
                 for cand in fifo_queue[1:]:
                     picked_vc = None
-                    for vc in range(num_vcs):
+                    for vc in vc_order:
                         if len(free_slots[vc]) < cand.gpus:
                             continue
                         if vc != vc_res:
@@ -1047,8 +1103,7 @@ def plot_convergence(history: list[dict], output_path: str | Path, title: str = 
         "carbon_ratio_vs_ef" in h for h in history
     )
     if use_ratio:
-        # Multi-day training: raw kg is dominated by which day was sampled, so plot
-        # carbon relative to the Earliest-Finish baseline on that same day.
+        # Normalize multi-day carbon against the same-day Earliest-Finish baseline
         ce_vals = np.array([h["carbon_ratio_vs_ef"] for h in history], dtype=np.float64)
         ce_label = "Carbon / Earliest-Finish carbon (same day)  [lower is better]"
     else:

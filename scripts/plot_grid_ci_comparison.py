@@ -44,7 +44,7 @@ def main():
     it_df = load_ci_df(IT_CSV)
     de_df = load_ci_df(DE_CSV)
 
-    print("=== SUMMARY STATS (Apr-Jul 2021, 5-min samples) ===")
+    print("Summary Stats (Apr-Jul 2021, 5-min samples)")
     for name, df in [("IT-NO (Italy)", it_df), ("DE (Germany) ", de_df)]:
         v = df["carbonIntensity"].to_numpy(dtype=float)
         # Daily min-max swing
@@ -56,7 +56,7 @@ def main():
             f"avg daily peak->trough drop={daily_drop.mean():4.1f}% (max={daily_drop.max():4.1f}%)"
         )
 
-    print("\n=== HORIZON DROP PROBABILITIES (Apr-Jul 2021) ===")
+    print("\nHorizon Drop Probabilities (Apr-Jul 2021)")
     horizons_min = [15, 60, 180, 360, 720, 1440]
     h_labels = ["15m", "1h", "3h", "6h", "12h", "24h"]
     drop_stats = {"IT-NO": {"ge15": [], "ge25": [], "mean_drop": []}, "DE": {"ge15": [], "ge25": [], "mean_drop": []}}
@@ -65,8 +65,7 @@ def main():
         print(f"  {tag}:")
         for hm, hl in zip(horizons_min, h_labels):
             step = hm // 5
-            # Best (minimum) CI reachable within [t, t + h] vs CI(t)
-            # Rolling forward min over next `step` samples
+            # Rolling forward minimum CI within [t, t + h] vs CI(t)
             n = len(v) - step
             # Vectorized sliding window min via pandas
             rev_min = pd.Series(v[::-1]).rolling(step + 1, min_periods=1).min().to_numpy()[::-1][:n]
@@ -80,7 +79,7 @@ def main():
             print(f"    <={hl:3s}: avg best drop={md:5.2f}% | P(drop>=15%)={ge15:5.1f}% | P(drop>=25%)={ge25:5.1f}%")
 
     # Compute 28-day July temporal oracle ceilings on IT-NO and DE
-    print("\n=== EXACT 28-DAY JULY MARCONI100 TEMPORAL ORACLE CEILINGS (259,091 jobs) ===")
+    print("\n28-Day July Marconi100 Temporal Oracle Ceilings (259,091 jobs)")
     bundle = load_dataset(ROOT, gpus_per_node=4, load_power_profiles=False, gpu_filter="requested_only", completed_only=False, load_pue=False)
     days = [f"2021-07-{d:02d}" for d in range(2, 30)]
     day_arrays = []

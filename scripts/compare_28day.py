@@ -259,7 +259,7 @@ def print_scoreboard(bench: dict, show_items: list[tuple[str, str]]) -> None:
     sjf_kg = pooled.get("sjf", {}).get("cohort_carbon_kg")
     n_jobs = ef["jobs"]
 
-    print(f"\n=== 28-DAY UNSEEN JULY COMPARISON ({bench['days'][0]}..{bench['days'][-1]}, N={n_jobs:,} jobs) ===")
+    print(f"\n28-Day Unseen July Comparison ({bench['days'][0]}..{bench['days'][-1]}, N={n_jobs:,} jobs)")
     hdr = (
         f"{'Policy':30s} | {'CO2 (kg)':>9s} | {'vs FIFO':>7s} | {'vs EASY':>7s} | {'vs SJF':>7s} | "
         f"{'spCF%':>6s} | {'tmCI%':>6s} | {'QoS':>6s} | {'MeanW':>7s} | {'P95':>5s} | {'P99':>6s}"
@@ -291,7 +291,7 @@ def print_per_day(bench: dict, focus_key: str) -> None:
     per_day = bench["per_day"]
     if focus_key not in bench["pooled"]:
         return
-    print(f"\n=== PER-DAY CO2 & QOS: {focus_key} vs FIFO, SJF, EASY-Backfill ===")
+    print(f"\nPer-Day CO2 & QoS: {focus_key} vs FIFO, SJF, EASY-Backfill")
     hdr = (
         f"{'Day':10s} | {'Jobs':>6s} | {'FIFO kg':>8s} | {'SJF':>7s} | {'EASY':>7s} | "
         f"{focus_key[:14]:>14s} | {'QoS FIFO':>8s} | {'QoS SJF':>7s} | {'QoS EASY':>8s} | {'QoS RL':>6s}"

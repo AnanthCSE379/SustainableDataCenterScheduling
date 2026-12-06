@@ -101,8 +101,7 @@ def generate(root, output, only="all", start=None, end=None):
         paths = sorted((root / "data/processed").glob("*/jobs*.parquet"))
         if not paths:
             raise ValueError("no job tables")
-        # The tables are execution-month extracts. Do not plot partial earlier
-        # submission months as though they were complete arrival logs.
+        # Tables are execution-month extracts, so clamp the window to full months
         month_starts = [
             pd.to_datetime(p.parent.name, format="%y_%m", utc=True) for p in paths
         ]

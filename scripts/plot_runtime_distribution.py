@@ -55,8 +55,7 @@ def main() -> None:
     min_rt = float(runtimes.min())
 
     edges = build_edges(max_rt)
-    # Left-open, right-closed bins: (0, 1], (1, 5], (5, 10], ...
-    # Since all valid jobs satisfy runtime > 0, every job falls in exactly one bin.
+    # Left-open, right-closed bins covering all positive runtimes
     bin_idx = np.searchsorted(edges, runtimes, side="left") - 1
     bin_idx = np.clip(bin_idx, 0, len(edges) - 2)
     counts = np.bincount(bin_idx, minlength=len(edges) - 1)

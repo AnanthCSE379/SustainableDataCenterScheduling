@@ -32,7 +32,7 @@ ROOT = Path(__file__).resolve().parent
 
 
 def _print_split_table(title: str, pooled_baselines: dict, pooled_edrl: dict) -> None:
-    print(f"\n=== {title} ===")
+    print(f"\n{title}")
     print(f"{'Policy':42s} | {'Carbon kg':>10s} | {'vs Hist':>8s} | {'QoS':>7s} | {'Wait (s)':>9s}")
     print("-" * 88)
     h_ce = pooled_baselines["historical_log"]["cohort_carbon_kg"]
@@ -218,7 +218,7 @@ def main():
     lc_metrics = rollout(env_factory(), Heuristic("lowest_carbon"))
     rr_metrics = rollout(env_factory(), Heuristic("round_robin"))
 
-    print(f"\n=== Scheduling Day: {args.day} ({len(jobs)} jobs, {len(warm)} warm jobs) ===")
+    print(f"\nScheduling Day: {args.day} ({len(jobs)} jobs, {len(warm)} warm jobs)")
     print(f"Historical Log  : carbon={hist_metrics['cohort_carbon_kg']:.2f} kg | QoS={hist_metrics['mean_qos']:.4f}")
     print(f"Earliest-Finish : carbon={ef_metrics['cohort_carbon_kg']:.2f} kg | QoS={ef_metrics['mean_qos']:.4f}")
     print(f"Cleanest-Idle   : carbon={ci_metrics['cohort_carbon_kg']:.2f} kg | QoS={ci_metrics['mean_qos']:.4f}")

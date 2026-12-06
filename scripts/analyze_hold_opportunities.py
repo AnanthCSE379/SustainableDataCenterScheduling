@@ -153,7 +153,7 @@ def main() -> None:
     rows: list[dict] = []
     opp_by_day: dict[str, dict[int, float]] = {}
 
-    print("=== Baseline k=0 Clean-VC Placement Share & >=5% Hold Opportunities ===")
+    print("Baseline k=0 Clean-VC Placement Share & >=5% Hold Opportunities")
     for day, label in STUDY_DAYS:
         t0 = timestamp(day)
         jobs, warm = case_jobs(bundle, day)
@@ -206,7 +206,7 @@ def main() -> None:
         w.writeheader()
         w.writerows(rows)
 
-    print("\n=== Closed-Loop Results Requiring >=5% Cleaner VC ===")
+    print("\nClosed-Loop Results Requiring >=5% Cleaner VC")
     print("%16s | %5s | %6s | %6s | %10s | %8s | %8s | %8s" % (
         "Day", "k (s)", "Opp%", "Trig%", "CO2 (kg)", "vs FIFO", "MeanQoS", "MeanW(s)"
     ))

@@ -271,9 +271,20 @@ def timestamp(value: str) -> float:
     return float(pd.Timestamp(value, tz="UTC").timestamp())
 
 
-def read_carbon(root: str | Path) -> Carbon:
-    """Load and validate grid carbon intensity from data/external/carbon_emissions_data_15m.csv."""
-    path = Path(root) / "data/external/carbon_emissions_data_15m.csv"
+DEFAULT_CARBON_FILE = "data/external/carbon_emissions_data_15m.csv"
+
+
+def _resolve_carbon_path(root: str | Path, carbon_file: str | Path | None = None) -> Path:
+    root_path = Path(root)
+    if not carbon_file:
+        return root_path / DEFAULT_CARBON_FILE
+    path = Path(carbon_file)
+    return path if path.is_absolute() else (root_path / path)
+
+
+def read_carbon(root: str | Path, carbon_file: str | Path | None = None) -> Carbon:
+    """Load and validate grid carbon intensity from a CSV file."""
+    path = _resolve_carbon_path(root, carbon_file)
     frame = pd.read_csv(path, usecols=["datetime", "carbonIntensity", "zone"])
     if frame.empty or frame["zone"].isna().any() or frame["zone"].nunique() != 1:
         raise ValueError("carbon CSV must contain one complete nonempty zone series")
@@ -339,12 +350,15 @@ def resolve_gpu_demand(
     return None, "missing_gpu_skipped"
 
 
-def input_fingerprints(root: str | Path) -> list[dict[str, str]]:
+def input_fingerprints(
+    root: str | Path,
+    carbon_file: str | Path | None = None,
+) -> list[dict[str, str]]:
     """Return SHA-256 digests of the input parquet tables and carbon CSV."""
     root = Path(root)
     paths = sorted((root / "data/processed").glob("*/jobs*.parquet"))
     paths += sorted((root / "data/processed").glob("*/facility_power_*.parquet"))
-    carbon_path = root / "data/external/carbon_emissions_data_15m.csv"
+    carbon_path = _resolve_carbon_path(root, carbon_file)
     if carbon_path.exists():
         paths.append(carbon_path)
     records = []
@@ -353,8 +367,12 @@ def input_fingerprints(root: str | Path) -> list[dict[str, str]]:
         with path.open("rb") as handle:
             for chunk in iter(lambda: handle.read(8 * 1024 * 1024), b""):
                 digest.update(chunk)
+        try:
+            rel_path = str(path.relative_to(root))
+        except ValueError:
+            rel_path = str(path)
         records.append(
-            {"path": str(path.relative_to(root)), "sha256": digest.hexdigest()}
+            {"path": rel_path, "sha256": digest.hexdigest()}
         )
     return records
 
@@ -367,18 +385,23 @@ def load_dataset(
     completed_only: bool = False,
     load_pue: bool = False,
     use_cache: bool = True,
+    carbon_file: str | Path | None = None,
 ) -> dict:
     """Load validated jobs, carbon series, and optional PUE into a reusable bundle."""
     root = Path(root)
     cache_dir = root / "results/cache"
+    carbon_path = _resolve_carbon_path(root, carbon_file)
+    default_carbon = root / DEFAULT_CARBON_FILE
+    ci_suffix = "" if carbon_path.resolve() == default_carbon.resolve() else f"_ci_{carbon_path.stem}"
     tag = (
         f"edrl_v2_{'trace' if load_power_profiles else 'paper'}"
         f"_g{gpus_per_node}_{gpu_filter}"
         f"{'_comp' if completed_only else ''}"
         f"{'_pue' if load_pue else ''}"
+        f"{ci_suffix}"
     )
     cache_path = cache_dir / f"{tag}.pkl"
-    fingerprints = input_fingerprints(root)
+    fingerprints = input_fingerprints(root, carbon_file=carbon_file)
 
     if use_cache and cache_path.exists():
         with cache_path.open("rb") as handle:
@@ -386,7 +409,7 @@ def load_dataset(
         if cached.get("manifest", {}).get("files") == fingerprints:
             return cached
 
-    carbon = read_carbon(root)
+    carbon = read_carbon(root, carbon_file=carbon_file)
     pue = read_pue(root) if load_pue else None
     paths = sorted((root / "data/processed").glob("*/jobs*.parquet"))
     if not paths:

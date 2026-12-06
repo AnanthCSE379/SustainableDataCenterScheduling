@@ -4,14 +4,23 @@ VENV_PYTHON := $(VENV)/bin/python
 RUN_PYTHON := $(if $(wildcard $(VENV_PYTHON)),$(VENV_PYTHON),$(PYTHON))
 
 DEVICE ?= cpu
-ITERATIONS ?= 1500
-MODEL ?= results/exp7_effective_energy_48h/best_model.pt
+ITERATIONS ?= 700
+SEEDS ?= 1,2,3,4
+WORKERS ?= 6
+RUN_ID ?= exp8_effective_wait_48h
+CARBON_FILE ?=
+VC_BACKFILL ?=
+MODEL ?= results/exp8_effective_wait_48h/final_model.pt
 PYTHON_FILES := train.py schedule.py eda.py dashboard.py scripts src tests
+
+CARBON_FLAG := $(if $(CARBON_FILE),--carbon-file "$(CARBON_FILE)",)
+BACKFILL_FLAG := $(if $(VC_BACKFILL),--vc-backfill,)
 
 .DEFAULT_GOAL := help
 .PHONY: help install format format-check lint test check \
-	train-smoke train-baseline train-defer-6h train-defer-24h train-defer-48h \
-	eval-val eval-test eval-baselines-28d compare-28d dashboard inspect-demo
+	train-smoke train-baseline train-defer-6h train-defer-24h train-defer-48h train-model12 multiseed-exp8 \
+	eval-val eval-test eval-baselines-28d eval-custom-grid eval-transfer eval-carbon-easy eval-vc-backfill \
+	compare-28d dashboard inspect-demo
 
 help:
 	@echo "make install             Create .venv and install dependencies"
@@ -25,9 +34,15 @@ help:
 	@echo "make train-defer-6h      Train 6h forecast + additive reward + defer"
 	@echo "make train-defer-24h     Train 24h effective forecast + energy-weighted reward"
 	@echo "make train-defer-48h     Train 48h effective forecast + energy-weighted reward"
+	@echo "make train-model12       Train 48h effective-wait model (optional CARBON_FILE=..., VC_BACKFILL=1)"
+	@echo "make multiseed-exp8      Train and evaluate Model 12 + W(s) across extra seeds (SEEDS=...)"
 	@echo "make eval-val            Freeze weights on June validation (MODEL=...)"
 	@echo "make eval-test           Evaluate frozen model on July test split (MODEL=...)"
 	@echo "make eval-baselines-28d  Run 28-day July SJF and EASY-Backfill baselines"
+	@echo "make eval-custom-grid    Freeze June and test 28 July days for a custom grid (RUN_ID=...)"
+	@echo "make eval-transfer       Run zero-shot IT-NO -> DE and GB transfer on 28 July days"
+	@echo "make eval-carbon-easy    Sweep Carbon-Aware EASY on June val and test on 28 July days"
+	@echo "make eval-vc-backfill    Evaluate Model 12 with per-VC EASY-Backfill on 28 July days"
 	@echo "make compare-28d         Print 28-day July comparison table from saved results"
 	@echo "make dashboard           Start the local Streamlit dashboard"
 	@echo "make inspect-demo        Record a sample heuristic trace for the dashboard"
@@ -95,7 +110,7 @@ train-defer-24h:
 		--learning-rate 1e-4 \
 		--lr-schedule cosine \
 		--lr-min 1e-5 \
-		--iterations "$(ITERATIONS)" \
+		--iterations 1500 \
 		--device "$(DEVICE)"
 
 train-defer-48h:
@@ -116,6 +131,29 @@ train-defer-48h:
 		--iterations 600 \
 		--device "$(DEVICE)"
 
+train-model12:
+	"$(RUN_PYTHON)" -B train.py \
+		--run-id "$(RUN_ID)" \
+		--split-preset may15_jun10 \
+		--state-mode paper_ci_window_effective_wait \
+		--reward-mode additive_energy_weighted \
+		--defer-horizons 3600,10800,21600,43200,86400,129600,172800 \
+		--max-total-defer 172800 \
+		--min-defer-runtime 300 \
+		--epsilon-start 0.4 \
+		--epsilon-min 0.02 \
+		--epsilon-decay 0.9955 \
+		--learning-rate 1e-4 \
+		--lr-schedule cosine \
+		--lr-min 1e-5 \
+		--iterations "$(ITERATIONS)" \
+		--device "$(DEVICE)" \
+		$(CARBON_FLAG) \
+		$(BACKFILL_FLAG)
+
+multiseed-exp8:
+	"$(RUN_PYTHON)" -B scripts/run_multiseed_exp8.py --seeds "$(SEEDS)" --device "$(DEVICE)"
+
 eval-val:
 	"$(RUN_PYTHON)" -B schedule.py --model "$(MODEL)" --split val --device "$(DEVICE)"
 
@@ -124,6 +162,18 @@ eval-test:
 
 eval-baselines-28d:
 	"$(RUN_PYTHON)" -B scripts/eval_28day_baselines.py
+
+eval-custom-grid:
+	"$(RUN_PYTHON)" -B scripts/eval_custom_grid.py --run-id "$(RUN_ID)" --workers "$(WORKERS)"
+
+eval-transfer:
+	"$(RUN_PYTHON)" -B scripts/eval_zero_shot_transfer.py --workers "$(WORKERS)"
+
+eval-carbon-easy:
+	"$(RUN_PYTHON)" -B scripts/eval_carbon_easy.py --workers "$(WORKERS)"
+
+eval-vc-backfill:
+	"$(RUN_PYTHON)" -B scripts/eval_vc_backfill.py --workers "$(WORKERS)"
 
 compare-28d:
 	"$(RUN_PYTHON)" -B scripts/compare_28day.py

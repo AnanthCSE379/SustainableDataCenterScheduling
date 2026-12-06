@@ -960,6 +960,173 @@ class TestCustomMechanisms(unittest.TestCase):
         self.assertIsNotNone(losses)
         self.assertTrue(all(np.isfinite(x) for x in losses))
 
+    def test_effective_wait_signed_vc_load(self):
+        """Signed per-VC load encodes free fraction when immediate and exact QoS hit when queued."""
+        carbon = _make_synthetic_carbon()
+        topo = dict(
+            node_counts=[1, 2],  # VC 0 = 4 GPUs, VC 1 = 8 GPUs
+            carbon_multipliers=[1.0, 1.1],
+            gpus_per_node=4,
+            node_labels=[0, 1, 2],
+        )
+        horizons = (3600.0, 10800.0)
+        # Warm job fills all 4 GPUs on VC 0 until t = 300s; VC 1 is completely idle
+        warm = [_make_job(801, submit=-100.0, gpus=4, runtime=400.0)]
+        wb = {801: [0]}
+        jobs = [
+            _make_job(1, submit=0.0, gpus=4, runtime=30.0),     # short job facing 300s queue on VC 0
+            _make_job(2, submit=0.0, gpus=4, runtime=14400.0),  # long 4h job facing same 300s queue
+            _make_job(3, submit=0.0, gpus=8, runtime=600.0),    # 8-GPU job > VC 0 capacity (4 GPUs)
+            _make_job(4, submit=0.0, gpus=4, runtime=7200.0),   # deferred 1h onto VC 1 -> books [3600, 10800)
+            _make_job(5, submit=1800.0, gpus=8, runtime=3600.0),  # overlaps VC 1 booking at 3600 -> must wait
+        ]
+        env = SchedulingEnv(
+            jobs=jobs,
+            carbon=carbon,
+            capacity=3,
+            start=0.0,
+            arrivals_end=86400.0,
+            topology=topo,
+            warm_jobs=warm,
+            warm_bindings=wb,
+            state_mode="paper_ci_window_effective_wait",
+            reward_mode="additive_energy_weighted",
+            defer_horizons=horizons,
+            max_total_defer=10800.0,
+            min_defer_runtime=300.0,
+        )
+        # 3 job + 2 VCs + 1 CI + 2 horizons = 8 dims; VC slots already scaled in [-1, 1]
+        self.assertEqual(env.state_dim, 8)
+        self.assertEqual(list(env.observation_scale()[3:5]), [1.0, 1.0])
+
+        # Job 1 (30s): VC 0 has 300s wait -> -300 / (300 + 30), VC 1 is empty -> +1.0
+        o1 = env.observation()
+        self.assertAlmostEqual(float(o1[3]), -300.0 / 330.0, places=5)
+        self.assertAlmostEqual(float(o1[4]), 1.0, places=5)
+
+        # Put Job 1 on VC 1 (uses 4 of 8 GPUs for 30s) -> Job 2 (4h) arrives at t=0
+        o2, _, _, _, _ = env.step(1)
+        # VC 0 still has 300s wait, but for a 4h job that is only -300 / 14700 = -0.0204
+        self.assertAlmostEqual(float(o2[3]), -300.0 / 14700.0, places=5)
+        self.assertGreater(float(o2[3]), float(o1[3]) + 0.85)
+        # VC 1 has 4 of 8 GPUs still idle -> +0.5
+        self.assertAlmostEqual(float(o2[4]), 0.5, places=5)
+
+        # Schedule Job 2 on VC 0 -> Job 3 (8 GPUs) cannot fit on VC 0 (cap 4 -> -1.0)
+        o3, _, _, _, _ = env.step(0)
+        self.assertAlmostEqual(float(o3[3]), -1.0, places=5)
+        # VC 1 only has 4 GPUs idle (needs 8), waits 30s for Job 1 -> -30 / (30 + 600)
+        self.assertAlmostEqual(float(o3[4]), -30.0 / 630.0, places=5)
+
+        # Schedule Job 3 on VC 1 ([30, 630)) -> defer Job 4 by 1h onto VC 1 ([3600, 10800))
+        env.step(1)
+        o5, _, _, _, _ = env.step(2)  # action 2 = DEFER +1h (lands on VC 1 since VC 0 is busy until 14700)
+        # Job 5 arrives at t=1800 needing 8 GPUs for 3600s; VC 1 has 4 slots booked [3600, 10800)
+        # so 4 slots can only start at 10800 -> wait = 10800 - 1800 = 9000s
+        self.assertAlmostEqual(float(o5[3]), -1.0, places=5)
+        self.assertAlmostEqual(float(o5[4]), -9000.0 / (9000.0 + 3600.0), places=5)
+
+    def test_carbon_easy_holds_heavy_jobs_and_prefers_clean_vc(self):
+        """Carbon-aware EASY holds >=threshold jobs to cleanest horizon, runs short jobs immediately, prefers clean VC."""
+        from src.evaluate import run_queue_baseline
+
+        step = 300.0
+        times = np.arange(int(72 * 3600 / step), dtype=np.float64) * step
+        # [0h, 6h): 350 g/kWh, [6h, 18h): 120 g/kWh, [18h, 72h): 300 g/kWh
+        vals = np.where(times < 21600.0, 350.0, np.where(times < 64800.0, 120.0, 300.0))
+        carbon = Carbon(times, vals)
+        # VC 1 is cleaner (1.0) than VC 0 (1.2)
+        topo = dict(
+            node_counts=[1, 1],
+            vc_gpus=[4, 4],
+            carbon_multipliers=[1.2, 1.0],
+            gpus_per_node=4,
+            seed=0,
+            node_labels=[0, 1],
+        )
+        # Job 1: 4 GPUs x 6h = 24 GPU-h (>= 16 GPU-h) arrives at t=0 -> should hold to +6h (21600s) on clean VC 1
+        # Job 2: 4 GPUs x 1h = 4 GPU-h (< 16 GPU-h) arrives at t=60s -> runs immediately on clean VC 1 without waiting
+        jobs = [
+            _make_job(1, submit=0.0, gpus=4, runtime=21600.0),
+            _make_job(2, submit=60.0, gpus=4, runtime=3600.0),
+        ]
+        env = SchedulingEnv(
+            jobs=jobs,
+            carbon=carbon,
+            capacity=2,
+            start=0.0,
+            arrivals_end=86400.0,
+            topology=topo,
+            state_mode="paper",
+            reward_mode="paper",
+            defer_horizons=(),
+            max_total_defer=0.0,
+            record_assignments=True,
+        )
+        run_queue_baseline(
+            env,
+            "carbon_easy",
+            hold_threshold_gh=16.0,
+            hold_cap_hours=24.0,
+            lookahead_horizons=(3600.0, 10800.0, 21600.0, 43200.0, 86400.0),
+            cleanest_vc_first=True,
+        )
+        self.assertEqual(env.routes[2], 1)
+        self.assertAlmostEqual(env.starts[2], 60.0, places=3)
+        self.assertEqual(env.routes[1], 1)
+        self.assertAlmostEqual(env.starts[1], 21600.0, places=3)
+        self.assertEqual(env.defer_counts.get(1, 0), 1)
+        self.assertEqual(env.defer_counts.get(2, 0), 0)
+
+    def test_per_vc_easy_backfill_mode_leaves_gap_for_short_jobs(self):
+        """With vc_backfill=True, a waiting gang job leaves open gaps on early-free slots for short jobs."""
+        carbon = _make_synthetic_carbon(hours=48)
+        topo = dict(
+            node_counts=[2, 2],
+            vc_gpus=[8, 8],
+            carbon_multipliers=[1.0, 1.1],
+            gpus_per_node=4,
+            seed=0,
+            node_labels=[0, 1, 2, 3],
+        )
+        # Warm job occupies 4 GPUs on VC 0 until t = 1000s; remaining 4 GPUs on VC 0 are free at t = 0
+        warm = [_make_job(901, submit=-200.0, gpus=4, runtime=1200.0)]
+        wb = {901: [0]}
+        # Job 1: 8 GPUs, 3600s arrives at t=0 -> must wait until t=1000s, leaving [0, 1000) open on 4 GPUs
+        # Job 2: 4 GPUs, 600s arrives at t=10s -> backfills into [10, 610) with 0 wait
+        # Job 3: 4 GPUs, 1200s arrives at t=20s -> cannot fit before t=1000s, runs at t=4600s
+        jobs = [
+            _make_job(1, submit=0.0, gpus=8, runtime=3600.0),
+            _make_job(2, submit=10.0, gpus=4, runtime=600.0),
+            _make_job(3, submit=20.0, gpus=4, runtime=1200.0),
+        ]
+        env = SchedulingEnv(
+            jobs=jobs,
+            carbon=carbon,
+            capacity=4,
+            start=0.0,
+            arrivals_end=86400.0,
+            topology=topo,
+            warm_jobs=warm,
+            warm_bindings=wb,
+            state_mode="paper_ci_window_effective_wait",
+            reward_mode="additive_energy_weighted",
+            defer_horizons=(3600.0, 10800.0),
+            max_total_defer=10800.0,
+            min_defer_runtime=300.0,
+            vc_backfill=True,
+        )
+        env.reset()
+        env.step(0)  # Job 1 -> VC 0 at [1000, 4600)
+        env.step(0)  # Job 2 -> backfills VC 0 at [10, 610)
+        env.step(0)  # Job 3 -> waits after Job 1 at [4600, 5800)
+        m = env.metrics(verify=True)
+        self.assertEqual(m["jobs"], 3)
+        self.assertAlmostEqual(env.starts[1], 1000.0, places=3)
+        self.assertAlmostEqual(env.starts[2], 10.0, places=3)
+        self.assertAlmostEqual(env.waits[2], 0.0, places=3)
+        self.assertAlmostEqual(env.starts[3], 4600.0, places=3)
+
 
 if __name__ == "__main__":
     unittest.main()
