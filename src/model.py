@@ -1,7 +1,5 @@
 """Dueling Double DQN (D3QN) agents, batched ensemble network, and replay buffer."""
 
-# Contains the code for the model construction
-
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
@@ -129,6 +127,10 @@ class D3QNConfig:
     layer_norm: bool = False  # add LayerNorm before hidden ReLUs
     reward_mode: str = "paper"  # paper, additive_relative, or additive_energy_weighted
     input_scale: tuple[float, ...] | None = None
+    arch: str = "flat"  # flat or action_conditioned
+    vc_factors: tuple[float, ...] | None = None
+    vc_capacities: tuple[int, ...] | None = None
+    defer_horizons: tuple[float, ...] | None = None
     seed: int = 0
 
     def __post_init__(self):
@@ -170,6 +172,10 @@ class D3QNConfig:
             arr = np.asarray(self.input_scale, dtype=np.float64)
             if not np.isfinite(arr).all() or (arr <= 0).any():
                 raise ValueError("input_scale entries must be positive and finite")
+        if self.arch not in ("flat", "action_conditioned"):
+            raise ValueError(f"arch must be 'flat' or 'action_conditioned', got {self.arch!r}")
+        if self.arch == "action_conditioned" and not self.vc_factors:
+            raise ValueError("action_conditioned arch requires vc_factors")
 
 
 def _build_mlp(
@@ -713,7 +719,7 @@ class D3QN:
     @classmethod
     def from_payload(cls, data: dict, device: str | torch.device = "cpu") -> "D3QN":
         cfg_dict = dict(data["config"])
-        for k in ("hidden", "heads", "input_scale"):
+        for k in ("hidden", "heads", "input_scale", "vc_factors", "vc_capacities", "defer_horizons"):
             if cfg_dict.get(k) is not None:
                 cfg_dict[k] = tuple(cfg_dict[k])
         agent = cls(
@@ -766,24 +772,42 @@ class BatchedD3QNEnsemble:
             np.random.default_rng(config.seed * 100 + i) for i in range(self.num_agents)
         ]
 
-        self.model = BatchedDuelingNetwork(
-            self.num_agents,
-            self.state_dim,
-            self.action_dim,
-            config.hidden,
-            config.heads,
-            config.input_scale,
-            layer_norm=config.layer_norm,
-        ).to(self.device)
-        self.target = BatchedDuelingNetwork(
-            self.num_agents,
-            self.state_dim,
-            self.action_dim,
-            config.hidden,
-            config.heads,
-            config.input_scale,
-            layer_norm=config.layer_norm,
-        ).to(self.device)
+        if config.arch == "action_conditioned":
+            from .action_conditioned import BatchedActionConditionedDuelingNetwork
+
+            net_kwargs = dict(
+                vc_factors=tuple(config.vc_factors or ()),
+                defer_horizons=tuple(config.defer_horizons or ()),
+                vc_capacities=tuple(config.vc_capacities) if config.vc_capacities is not None else None,
+                hidden=config.hidden,
+                heads=config.heads,
+                layer_norm=config.layer_norm,
+            )
+            self.model = BatchedActionConditionedDuelingNetwork(
+                self.num_agents, self.state_dim, self.action_dim, **net_kwargs
+            ).to(self.device)
+            self.target = BatchedActionConditionedDuelingNetwork(
+                self.num_agents, self.state_dim, self.action_dim, **net_kwargs
+            ).to(self.device)
+        else:
+            self.model = BatchedDuelingNetwork(
+                self.num_agents,
+                self.state_dim,
+                self.action_dim,
+                config.hidden,
+                config.heads,
+                config.input_scale,
+                layer_norm=config.layer_norm,
+            ).to(self.device)
+            self.target = BatchedDuelingNetwork(
+                self.num_agents,
+                self.state_dim,
+                self.action_dim,
+                config.hidden,
+                config.heads,
+                config.input_scale,
+                layer_norm=config.layer_norm,
+            ).to(self.device)
         self.target.load_state_dict(self.model.state_dict())
         self.target.requires_grad_(False)
         self._online_params = list(self.model.parameters())
@@ -998,7 +1022,7 @@ class BatchedD3QNEnsemble:
         cls, data: dict, device: str | torch.device = "cpu"
     ) -> "BatchedD3QNEnsemble":
         cfg_dict = dict(data["config"])
-        for k in ("hidden", "heads", "input_scale"):
+        for k in ("hidden", "heads", "input_scale", "vc_factors", "vc_capacities", "defer_horizons"):
             if cfg_dict.get(k) is not None:
                 cfg_dict[k] = tuple(cfg_dict[k])
         ens = cls(
@@ -1042,14 +1066,30 @@ class InferenceAgent:
         self.config = dict(payload["config"])
         self.device = torch.device(device)
         input_scale = self.config.get("input_scale")
-        self.model = DuelingNetwork(
-            self.state_dim,
-            self.action_dim,
-            tuple(self.config["hidden"]),
-            tuple(self.config["heads"]),
-            tuple(input_scale) if input_scale is not None else None,
-            layer_norm=bool(self.config.get("layer_norm", False)),
-        ).to(self.device)
+        arch = str(self.config.get("arch", "flat"))
+        if arch == "action_conditioned":
+            from .action_conditioned import ActionConditionedDuelingNetwork
+
+            vc_caps = self.config.get("vc_capacities")
+            self.model = ActionConditionedDuelingNetwork(
+                self.state_dim,
+                self.action_dim,
+                vc_factors=tuple(self.config["vc_factors"]),
+                defer_horizons=tuple(self.config.get("defer_horizons") or ()),
+                vc_capacities=tuple(vc_caps) if vc_caps is not None else None,
+                hidden=tuple(self.config["hidden"]),
+                heads=tuple(self.config["heads"]),
+                layer_norm=bool(self.config.get("layer_norm", False)),
+            ).to(self.device)
+        else:
+            self.model = DuelingNetwork(
+                self.state_dim,
+                self.action_dim,
+                tuple(self.config["hidden"]),
+                tuple(self.config["heads"]),
+                tuple(input_scale) if input_scale is not None else None,
+                layer_norm=bool(self.config.get("layer_norm", False)),
+            ).to(self.device)
         self.model.load_state_dict(payload["online"])
         self.model.eval()
         self.model.requires_grad_(False)

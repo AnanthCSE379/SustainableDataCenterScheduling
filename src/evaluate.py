@@ -600,22 +600,39 @@ class EDRLScheduler:
         self.device = torch.device(device)
         self._batched_net = self._build_batched_net()
 
-    def _build_batched_net(self) -> BatchedDuelingNetwork | None:
+    def _build_batched_net(self) -> torch.nn.Module | None:
         if not self.agents or not all(isinstance(a, InferenceAgent) for a in self.agents):
             return None
         a0 = self.agents[0]
         cfg0 = a0.config
-        input_scale = cfg0.get("input_scale")
+        arch = str(cfg0.get("arch", "flat"))
         layer_norm = bool(cfg0.get("layer_norm", False))
-        net = BatchedDuelingNetwork.from_single_state_dicts(
-            [a.model.state_dict() for a in self.agents],
-            state_dim=a0.state_dim,
-            action_dim=a0.action_dim,
-            hidden=tuple(cfg0["hidden"]),
-            heads=tuple(cfg0["heads"]),
-            input_scale=tuple(input_scale) if input_scale is not None else None,
-            layer_norm=layer_norm,
-        ).to(self.device)
+        if arch == "action_conditioned":
+            from .action_conditioned import BatchedActionConditionedDuelingNetwork
+
+            vc_caps = cfg0.get("vc_capacities")
+            net = BatchedActionConditionedDuelingNetwork.from_single_state_dicts(
+                [a.model.state_dict() for a in self.agents],
+                state_dim=a0.state_dim,
+                action_dim=a0.action_dim,
+                vc_factors=tuple(cfg0["vc_factors"]),
+                defer_horizons=tuple(cfg0.get("defer_horizons") or ()),
+                vc_capacities=tuple(vc_caps) if vc_caps is not None else None,
+                hidden=tuple(cfg0["hidden"]),
+                heads=tuple(cfg0["heads"]),
+                layer_norm=layer_norm,
+            ).to(self.device)
+        else:
+            input_scale = cfg0.get("input_scale")
+            net = BatchedDuelingNetwork.from_single_state_dicts(
+                [a.model.state_dict() for a in self.agents],
+                state_dim=a0.state_dim,
+                action_dim=a0.action_dim,
+                hidden=tuple(cfg0["hidden"]),
+                heads=tuple(cfg0["heads"]),
+                input_scale=tuple(input_scale) if input_scale is not None else None,
+                layer_norm=layer_norm,
+            ).to(self.device)
         net.eval()
         net.requires_grad_(False)
         return net

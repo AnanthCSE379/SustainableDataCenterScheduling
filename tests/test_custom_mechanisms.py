@@ -1127,6 +1127,45 @@ class TestCustomMechanisms(unittest.TestCase):
         self.assertAlmostEqual(env.waits[2], 0.0, places=3)
         self.assertAlmostEqual(env.starts[3], 4600.0, places=3)
 
+    def test_min_defer_gpu_hours_masks_small_jobs_only(self):
+        """Jobs below min_defer_gpu_hours have DEFER masked even if runtime >= min_defer_runtime."""
+        carbon = _make_synthetic_carbon(hours=48)
+        topo = dict(
+            node_counts=[2, 2],
+            vc_gpus=[8, 8],
+            carbon_multipliers=[1.0, 1.1],
+            gpus_per_node=4,
+            seed=0,
+            node_labels=[0, 1, 2, 3],
+        )
+        # Job 1: 4 GPUs x 2h = 8 GPU-h (< 16) -> DEFER masked
+        # Job 2: 4 GPUs x 4h = 16 GPU-h (>= 16) -> DEFER allowed
+        jobs = [
+            _make_job(1, submit=0.0, gpus=4, runtime=7200.0),
+            _make_job(2, submit=60.0, gpus=4, runtime=14400.0),
+        ]
+        env = SchedulingEnv(
+            jobs=jobs,
+            carbon=carbon,
+            capacity=4,
+            start=0.0,
+            arrivals_end=86400.0,
+            topology=topo,
+            state_mode="paper_ci_window_effective_wait",
+            reward_mode="additive_energy_weighted",
+            defer_horizons=(3600.0, 10800.0),
+            max_total_defer=10800.0,
+            min_defer_runtime=300.0,
+            min_defer_gpu_hours=16.0,
+        )
+        env.reset()
+        m1 = env.mask()
+        self.assertTrue(m1[:2].all())
+        self.assertFalse(m1[2:].any())
+        env.step(0)
+        m2 = env.mask()
+        self.assertTrue(m2.all())
+
 
 if __name__ == "__main__":
     unittest.main()

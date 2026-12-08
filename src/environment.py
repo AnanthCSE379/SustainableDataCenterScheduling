@@ -98,6 +98,7 @@ class SchedulingEnv:
         defer_horizons: tuple[float, ...] | list[float] = (),
         max_total_defer: float = 21600.0,
         min_defer_runtime: float = 3600.0,
+        min_defer_gpu_hours: float = 0.0,
         allow_carbon_wrap: bool = True,
         pue: PUESeries | None = None,
         record_assignments: bool = True,
@@ -122,6 +123,7 @@ class SchedulingEnv:
         self.defer_horizons = tuple(float(h) for h in defer_horizons)
         self.max_total_defer = float(max_total_defer)
         self.min_defer_runtime = float(min_defer_runtime)
+        self.min_defer_gpu_hours = float(min_defer_gpu_hours)
         self.allow_carbon_wrap = bool(allow_carbon_wrap)
         self.pue = pue
         self.record_assignments = bool(record_assignments)
@@ -147,6 +149,8 @@ class SchedulingEnv:
             raise ValueError("defer_horizons must contain positive finite seconds")
         if self.max_total_defer < 0 or not np.isfinite(self.max_total_defer):
             raise ValueError("max_total_defer must be finite and >= 0")
+        if self.min_defer_gpu_hours < 0 or not np.isfinite(self.min_defer_gpu_hours):
+            raise ValueError("min_defer_gpu_hours must be finite and >= 0")
         self._forecast_horizons = (
             self.defer_horizons
             if self.defer_horizons
@@ -284,6 +288,7 @@ class SchedulingEnv:
             "defer_horizons",
             "max_total_defer",
             "min_defer_runtime",
+            "min_defer_gpu_hours",
             "allow_carbon_wrap",
             "pue",
             "vc_backfill",
@@ -886,11 +891,10 @@ class SchedulingEnv:
         vc_mask = self.vc_capacities >= job.gpus
         if not self.defer_horizons:
             return vc_mask
-        defer_mask = (
-            self._defer_mask_true
-            if job.runtime >= self.min_defer_runtime
-            else self._defer_mask_false
-        )
+        can_defer = job.runtime >= self.min_defer_runtime
+        if can_defer and self.min_defer_gpu_hours > 0.0:
+            can_defer = (float(job.gpus) * (float(job.runtime) / 3600.0)) >= self.min_defer_gpu_hours
+        defer_mask = self._defer_mask_true if can_defer else self._defer_mask_false
         return np.concatenate((vc_mask, defer_mask))
 
     @staticmethod

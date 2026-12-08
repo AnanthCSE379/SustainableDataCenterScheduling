@@ -179,6 +179,7 @@ def make_env_factory(bundle: dict, day: str, topology: dict, config: dict):
     defer_horizons = tuple(float(h) for h in config.get("defer_horizons", ()))
     max_total_defer = float(config.get("max_total_defer", 21600.0))
     min_defer_runtime = float(config.get("min_defer_runtime", 3600.0))
+    min_defer_gpu_hours = float(config.get("min_defer_gpu_hours", 0.0))
     vc_backfill = bool(config.get("vc_backfill", False))
     pue = bundle.get("pue") if config.get("use_pue", False) else None
     carbon = bundle["carbon"]
@@ -200,6 +201,7 @@ def make_env_factory(bundle: dict, day: str, topology: dict, config: dict):
             defer_horizons=defer_horizons,
             max_total_defer=max_total_defer,
             min_defer_runtime=min_defer_runtime,
+            min_defer_gpu_hours=min_defer_gpu_hours,
             pue=pue,
             vc_backfill=vc_backfill,
         )
@@ -364,6 +366,18 @@ def train_edrl(
                 layer_norm=bool(config.get("layer_norm", False)),
                 reward_mode=str(config.get("reward_mode", "paper")),
                 input_scale=input_scale,
+                arch=str(config.get("arch", "flat")),
+                vc_factors=tuple(float(x) for x in topology["carbon_multipliers"])
+                if str(config.get("arch", "flat")) == "action_conditioned"
+                else None,
+                vc_capacities=tuple(
+                    int(n) * int(topology["gpus_per_node"]) for n in topology["node_counts"]
+                )
+                if str(config.get("arch", "flat")) == "action_conditioned"
+                else None,
+                defer_horizons=tuple(float(h) for h in config.get("defer_horizons", ()))
+                if str(config.get("arch", "flat")) == "action_conditioned"
+                else None,
                 seed=base_seed,
             ),
             device=device,
@@ -703,6 +717,8 @@ def run_experiment(args) -> dict:
         config["max_total_defer"] = float(args.max_total_defer)
     if getattr(args, "min_defer_runtime", None) is not None:
         config["min_defer_runtime"] = float(args.min_defer_runtime)
+    if getattr(args, "min_defer_gpu_hours", None) is not None:
+        config["min_defer_gpu_hours"] = float(args.min_defer_gpu_hours)
     if getattr(args, "learning_rate", None) is not None:
         config["learning_rate"] = float(args.learning_rate)
     if getattr(args, "lr_schedule", None) is not None:
@@ -719,6 +735,12 @@ def run_experiment(args) -> dict:
         config["carbon_file"] = str(args.carbon_file)
     if getattr(args, "vc_backfill", False):
         config["vc_backfill"] = True
+    if getattr(args, "arch", None) is not None:
+        config["arch"] = str(args.arch)
+    if getattr(args, "hidden", None) is not None:
+        config["hidden"] = [int(x) for x in str(args.hidden).split(",") if x.strip()]
+    if getattr(args, "heads", None) is not None:
+        config["heads"] = [int(x) for x in str(args.heads).split(",") if x.strip()]
     if args.smoke:
         config["iterations"] = min(int(config["iterations"]), 20)
         config["learning_starts"] = 64
@@ -990,6 +1012,7 @@ def main():
     parser.add_argument("--defer-horizons", default=None, help="Comma-separated single-step DEFER horizons in seconds, e.g. '3600,10800,21600,43200,86400' (empty disables DEFER)")
     parser.add_argument("--max-total-defer", type=float, default=None, help="Maximum legal DEFER horizon in seconds (default 21600 = 6h)")
     parser.add_argument("--min-defer-runtime", type=float, default=None, help="Minimum job runtime (s) eligible for DEFER actions (default 3600 = 1h)")
+    parser.add_argument("--min-defer-gpu-hours", type=float, default=None, help="Minimum job GPU-hours eligible for DEFER actions (default 0 = disabled)")
     parser.add_argument("--learning-rate", type=float, default=None, help="Initial Adam learning rate (default from config.json: 1e-4)")
     parser.add_argument("--lr-schedule", default=None, choices=["constant", "cosine"], help="Learning-rate schedule across training episodes (constant or cosine)")
     parser.add_argument("--lr-min", type=float, default=None, help="Minimum learning rate for cosine schedule (default: 0.1 * learning_rate)")
@@ -1001,6 +1024,9 @@ def main():
     parser.add_argument("--device", default=None, choices=["auto", "mps", "cpu", "cuda"], help="Compute device (default: auto benchmarks MPS vs CPU)")
     parser.add_argument("--carbon-file", default=None, help="Path to grid carbon intensity CSV (default: data/external/carbon_emissions_data_15m.csv)")
     parser.add_argument("--vc-backfill", action="store_true", help="Enable synchronized per-VC EASY-Backfill gap-packing inside each VC")
+    parser.add_argument("--arch", default=None, choices=["flat", "action_conditioned"], help="Network architecture: flat (19->15 MLP) or action_conditioned (shared per-action scorer)")
+    parser.add_argument("--hidden", default=None, help="Comma-separated hidden layer widths, e.g. '64,64'")
+    parser.add_argument("--heads", default=None, help="Comma-separated value/advantage head widths, e.g. '64,32'")
     parser.add_argument("--smoke", action="store_true", help="Fast smoke run (20 iterations)")
     parser.add_argument("--resume", action="store_true", help="Resume from checkpoint.pt")
     parser.add_argument("--eval-test", action="store_true", help="After May training & June freezing, run one-shot evaluation on untouched July test_days")

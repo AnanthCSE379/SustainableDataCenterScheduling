@@ -82,6 +82,7 @@ def _worker_chunk(spec_json: str, days_csv: str, out_json: str, out_npz: str) ->
             defer_horizons=horizons,
             max_total_defer=float(cfg["max_total_defer"]),
             min_defer_runtime=float(cfg["min_defer_runtime"]),
+            min_defer_gpu_hours=float(cfg.get("min_defer_gpu_hours", 0.0)),
             record_assignments=True,
             vc_backfill=True,
         )

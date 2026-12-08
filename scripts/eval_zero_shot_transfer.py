@@ -123,6 +123,8 @@ def _worker_chunk(spec_json: str, days_csv: str, out_json: str, out_npz: str) ->
             defer_horizons=horizons,
             max_total_defer=float(cfg["max_total_defer"]),
             min_defer_runtime=float(cfg["min_defer_runtime"]),
+            min_defer_gpu_hours=float(cfg.get("min_defer_gpu_hours", 0.0)),
+            vc_backfill=bool(cfg.get("vc_backfill", False)),
             record_assignments=True,
         )
         envs = _batched_eval_policies(sched, base_m_env, policies)
